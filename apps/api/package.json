@@ -21,6 +21,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1169.0",
     "@aws-sdk/s3-request-presigner": "^3.1169.0",
+    "@nestjs/cli": "^11.0.0",
     "@nestjs/common": "^11.0.0",
     "@nestjs/config": "^4.0.0",
     "@nestjs/core": "^11.0.0",
@@ -38,17 +39,17 @@
     "connect-redis": "^8.0.1",
     "cookie-parser": "^1.4.7",
     "express-session": "^1.18.1",
+    "graphql": "^16.15.0",
     "helmet": "^8.0.0",
     "ioredis": "^5.4.0",
     "jsonwebtoken": "^9.0.3",
     "pg": "^8.13.0",
+    "prisma": "^6.2.0",
     "reflect-metadata": "^0.2.0",
     "rxjs": "^7.8.0",
+    "typescript": "^5.8.0",
     "uuid": "^11.0.0",
-    "ws": "^8.23.0",
-    "@nestjs/cli": "^11.0.0",
-    "prisma": "^6.2.0",
-    "typescript": "^5.8.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@nestjs/testing": "^11.0.0",

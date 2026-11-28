@@ -1,4 +1,12 @@
-import { IsEmail, IsString, MinLength, IsOptional, MaxLength } from 'class-validator';
+import {
+  IsEmail,
+  IsString,
+  MinLength,
+  IsOptional,
+  MaxLength,
+  IsBoolean,
+  IsArray,
+} from 'class-validator';
 
 export class AppRegisterDto {
   @IsEmail()
@@ -78,4 +86,89 @@ export class AppResetPasswordDto {
 export class AppVerifyEmailDto {
   @IsString()
   token!: string;
+}
+
+export class AppMagicLinkRequestDto {
+  @IsEmail()
+  email!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  redirect_to?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  tenant_id?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  create_user?: boolean;
+}
+
+export class AppMagicLinkVerifyDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  token?: string;
+
+  @IsOptional()
+  @IsEmail()
+  email?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  otp?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  tenant_id?: string;
+}
+
+export class UpdateAuthProviderDto {
+  @IsBoolean()
+  enabled!: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  client_id?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  client_secret?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  scopes?: string[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  redirect_url?: string;
+}
+
+export class AppMfaCodeDto {
+  @IsString()
+  @MaxLength(24)
+  code!: string;
+}
+
+export class AppMfaChallengeDto {
+  @IsString()
+  mfa_token!: string;
+
+  @IsString()
+  @MaxLength(24)
+  code!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  tenant_id?: string;
 }

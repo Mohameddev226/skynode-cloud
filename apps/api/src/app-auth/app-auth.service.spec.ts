@@ -128,7 +128,7 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
       mockClient.query
         .mockResolvedValueOnce({ rowCount: 0, rows: [] }) // check email
         .mockResolvedValueOnce({ rows: [fakeUser] }) // insert user
-        .mockResolvedValueOnce({ rowCount: 1 }); // insert session
+        .mockResolvedValueOnce({ rowCount: 1 }); // insert session (user_agent, ip)
 
       const result = await service.register('ptest1234567', 'new@test.com', 'password123');
       expect(result).toHaveProperty('access_token');
@@ -136,6 +136,11 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
       expect(result.user.email).toBe('new@test.com');
       expect(result.active_tenant).toBeNull();
       expect(result.tenants).toEqual([]);
+
+      // Verify session insert includes user_agent and ip columns
+      const sessionCall = mockClient.query.mock.calls[2];
+      expect(sessionCall[0]).toContain('user_agent');
+      expect(sessionCall[0]).toContain('ip');
     });
   });
 
@@ -160,6 +165,7 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
         last_sign_in_at: null,
         is_banned: false,
         encrypted_password: passwordHash,
+        mfa_enabled: false,
       };
 
       const membership = {
@@ -175,19 +181,43 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
       };
 
       mockClient.query
-        .mockResolvedValueOnce({ rows: [fakeUser] }) // select user
+        .mockResolvedValueOnce({ rows: [fakeUser] }) // select user (LEFT JOIN user_mfa)
         .mockResolvedValueOnce({ rows: [membership] }) // fetchUserMemberships
         .mockResolvedValueOnce({ rowCount: 1 }) // update last_sign_in_at
         .mockResolvedValueOnce({ rowCount: 1 }); // insert session
 
       const res = await service.login('petromanage', 'owner@shell.com', 'correct-pass');
-      expect(res.active_tenant?.tenant_id).toBe('tenant-shell-id');
-      expect(res.tenants).toHaveLength(1);
+      expect((res as any).mfa_required).toBeUndefined();
+      expect((res as any).active_tenant?.tenant_id).toBe('tenant-shell-id');
+      expect((res as any).tenants).toHaveLength(1);
 
-      const verified = service.verifyToken(res.access_token, 'ptest1234567');
+      const verified = service.verifyToken((res as any).access_token, 'ptest1234567');
       expect(verified['tenant_id']).toBe('tenant-shell-id');
       expect(verified['tenant_role']).toBe('owner');
       expect(verified['permissions']).toEqual(['*:*']);
+    });
+
+    it('returns MFA challenge when user has TOTP enabled', async () => {
+      const passwordHash = await argon2.hash('correct-pass', { type: argon2.argon2id });
+      const fakeUser = {
+        id: 'user-mfa',
+        email: 'mfa@shell.com',
+        full_name: 'MFA User',
+        email_confirmed_at: new Date(),
+        created_at: new Date(),
+        updated_at: new Date(),
+        last_sign_in_at: null,
+        is_banned: false,
+        encrypted_password: passwordHash,
+        mfa_enabled: true,
+      };
+
+      mockClient.query.mockResolvedValueOnce({ rows: [fakeUser] }); // select user (LEFT JOIN user_mfa)
+
+      const res = await service.login('petromanage', 'mfa@shell.com', 'correct-pass');
+      expect((res as any).mfa_required).toBe(true);
+      expect((res as any).mfa_token).toBeDefined();
+      expect((res as any).factors).toEqual(['totp']);
     });
 
     it('throws ForbiddenException when logging into an unauthorized tenant', async () => {
@@ -200,6 +230,7 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
               email: 'owner@shell.com',
               is_banned: false,
               encrypted_password: passwordHash,
+              mfa_enabled: false,
             },
           ],
         })

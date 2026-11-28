@@ -56,6 +56,7 @@ export class ApiGatewayController {
     @Param('id') id: string,
     @Query('pk') pk = 'id',
     @Query('schema') schema = 'public',
+    @Query('select') select?: string,
   ) {
     const record = await this.apiGatewayService.getRowById(
       this.getApiContext(req),
@@ -63,6 +64,7 @@ export class ApiGatewayController {
       tableName,
       id,
       pk,
+      select,
     );
     return { data: record };
   }

@@ -64,4 +64,19 @@ export class MailService {
       text: `Reset your password: ${resetUrl}`,
     });
   }
+
+  async sendMagicLinkEmail(email: string, magicUrl: string, otpCode: string): Promise<void> {
+    await this.send({
+      to: email,
+      subject: 'Your SkyNode Sign-In Link & Code',
+      html: `
+        <h2>Sign in without a password</h2>
+        <p>Click the magic link below to sign in, or enter your 6-digit one-time code:</p>
+        <p><a href="${magicUrl}">${magicUrl}</a></p>
+        <p><strong>One-Time Code:</strong> <code>${otpCode}</code></p>
+        <p>This link and code expire in 15 minutes.</p>
+      `,
+      text: `Sign in link: ${magicUrl}\nOne-time code: ${otpCode}\nExpires in 15 minutes.`,
+    });
+  }
 }

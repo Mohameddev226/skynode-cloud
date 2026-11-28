@@ -449,7 +449,7 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
           // Simulate slow PostgreSQL DDL so parallel calls overlap cleanly
           await new Promise((r) => setTimeout(r, 15));
           return { rows: [] };
-        }),
+        }) as any,
       };
 
       // Launch two concurrent calls (mirrors auth/admin/users + auth/admin/stats in parallel)

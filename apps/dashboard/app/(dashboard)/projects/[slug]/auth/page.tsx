@@ -7,8 +7,6 @@ import {
   Plus,
   Search,
   Shield,
-  Key,
-  Settings,
   UserCheck,
   RefreshCw,
   Ban,
@@ -37,6 +35,8 @@ import { ErrorState } from '@/components/shared/error-state';
 import { EmptyState } from '@/components/shared/empty-state';
 import { TenantsTab } from '@/components/auth/tenants-tab';
 import { RolesTab } from '@/components/auth/roles-tab';
+import { ProvidersTab } from '@/components/auth/providers-tab';
+import { SessionsSecurityCard } from '@/components/auth/sessions-security-card';
 import { MultiTenancySettingsCard } from '@/components/auth/multi-tenancy-settings';
 import api from '@/lib/api';
 import { formatRelativeTime } from '@/lib/utils';
@@ -50,6 +50,7 @@ interface AppUser {
   updated_at: string;
   last_sign_in_at: string | null;
   is_banned: boolean;
+  mfa_enabled?: boolean;
 }
 
 interface AuthStats {
@@ -155,6 +156,18 @@ export default function AuthPage() {
     setActionLoadingId(null);
   }
 
+  async function handleResetUserMfa(user: AppUser) {
+    if (!confirm(`Reset 2FA / TOTP enrollment for ${user.email}?`)) return;
+    setActionLoadingId(user.id);
+    const res = await api.delete(`/api/v1/projects/${slug}/auth/admin/users/${user.id}/mfa`);
+    if (res.success) {
+      setUsers((prev) =>
+        prev.map((u) => (u.id === user.id ? { ...u, mfa_enabled: false } : u))
+      );
+    }
+    setActionLoadingId(null);
+  }
+
   const filtered = users.filter((u) =>
     u.email.toLowerCase().includes(search.toLowerCase()) ||
     (u.full_name && u.full_name.toLowerCase().includes(search.toLowerCase()))
@@ -244,6 +257,10 @@ export default function AuthPage() {
             Roles &amp; RBAC
           </TabsTrigger>
           <TabsTrigger value="providers">Providers</TabsTrigger>
+          <TabsTrigger value="sessions" className="gap-1.5">
+            <Shield className="h-3.5 w-3.5" />
+            Sessions
+          </TabsTrigger>
           <TabsTrigger value="policies">Policies</TabsTrigger>
           <TabsTrigger value="settings">Settings</TabsTrigger>
         </TabsList>
@@ -300,6 +317,11 @@ export default function AuthPage() {
                         ) : (
                           <Badge variant="secondary" className="text-xs">Unconfirmed</Badge>
                         )}
+                        {user.mfa_enabled && (
+                          <Badge variant="outline" className="text-xs text-emerald-500 border-emerald-500/30">
+                            MFA
+                          </Badge>
+                        )}
                       </div>
                       <span className="text-xs text-muted-foreground">
                         {user.last_sign_in_at ? formatRelativeTime(user.last_sign_in_at) : 'Never'}
@@ -308,6 +330,18 @@ export default function AuthPage() {
                         {formatRelativeTime(user.created_at)}
                       </span>
                       <div className="flex items-center justify-end gap-1">
+                        {user.mfa_enabled && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={actionLoadingId === user.id}
+                            onClick={() => handleResetUserMfa(user)}
+                            title="Reset user MFA"
+                            className="h-8 px-2 text-xs text-amber-500"
+                          >
+                            <Shield className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
@@ -350,30 +384,11 @@ export default function AuthPage() {
         </TabsContent>
 
         <TabsContent value="providers">
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">Authentication providers</CardTitle>
-              <CardDescription>Configure how users can sign in to your application.</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {[
-                { name: 'Email / Password', icon: Key, enabled: true },
-                { name: 'Magic Link', icon: Key, enabled: false },
-                { name: 'Google OAuth', icon: Shield, enabled: false },
-                { name: 'GitHub OAuth', icon: Shield, enabled: false },
-              ].map((provider) => (
-                <div key={provider.name} className="flex items-center justify-between py-2 border-b border-border last:border-0">
-                  <div className="flex items-center gap-2">
-                    <provider.icon className="h-4 w-4 text-muted-foreground" />
-                    <span className="text-sm font-medium">{provider.name}</span>
-                  </div>
-                  <Badge variant={provider.enabled ? 'default' : 'secondary'}>
-                    {provider.enabled ? 'Enabled' : 'Disabled'}
-                  </Badge>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
+          <ProvidersTab slug={slug} />
+        </TabsContent>
+
+        <TabsContent value="sessions">
+          <SessionsSecurityCard slug={slug} />
         </TabsContent>
 
         <TabsContent value="policies">

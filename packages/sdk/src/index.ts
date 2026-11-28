@@ -62,6 +62,26 @@ export interface AuthSessionResponse {
   tenants: TenantMembership[];
 }
 
+export interface MfaChallengeRequiredResponse {
+  mfa_required: true;
+  mfa_token: string;
+  expires_in: number;
+  factors: Array<'totp'>;
+}
+
+export interface ActiveSession {
+  id: string;
+  user_id: string;
+  active_tenant_id: string | null;
+  active_tenant_slug?: string | null;
+  user_agent: string | null;
+  ip: string | null;
+  created_at: string;
+  updated_at: string;
+  refresh_token_expires_at: string;
+  is_current?: boolean;
+}
+
 export function createClient(
   url: string,
   publishableKey: string,
@@ -79,6 +99,8 @@ class QueryBuilder<T = Record<string, any>> implements PromiseLike<SkyNodeResult
   private orderParam: string | undefined;
   private limitVal: number | undefined;
   private offsetVal: number | undefined;
+  private searchQuery: string | undefined;
+  private searchColsParam: string | undefined;
   private isSingle = false;
   private isMaybeSingle = false;
   private overrideTenantId: string | null | undefined = undefined;
@@ -172,6 +194,29 @@ class QueryBuilder<T = Record<string, any>> implements PromiseLike<SkyNodeResult
     return this;
   }
 
+  /**
+   * Column-level PostgreSQL full-text search operator (`fts`, `plfts`, `phfts`, `wfts`).
+   */
+  textSearch(
+    column: string,
+    query: string,
+    type: 'fts' | 'plfts' | 'phfts' | 'wfts' = 'fts',
+  ): this {
+    this.filters.push([column, `${type}.${query}`]);
+    return this;
+  }
+
+  /**
+   * Table-wide full-text + substring search across all text columns (or specified columns).
+   */
+  search(query: string, columns?: string[]): this {
+    this.searchQuery = query;
+    if (columns && columns.length > 0) {
+      this.searchColsParam = columns.join(',');
+    }
+    return this;
+  }
+
   order(column: string, options?: { ascending?: boolean }): this {
     const dir = options?.ascending === false ? 'desc' : 'asc';
     this.orderParam = `${column}.${dir}`;
@@ -228,6 +273,8 @@ class QueryBuilder<T = Record<string, any>> implements PromiseLike<SkyNodeResult
       if (this.orderParam) query.set('order', this.orderParam);
       if (this.limitVal !== undefined) query.set('limit', String(this.limitVal));
       if (this.offsetVal !== undefined) query.set('offset', String(this.offsetVal));
+      if (this.searchQuery) query.set('search', this.searchQuery);
+      if (this.searchColsParam) query.set('searchCols', this.searchColsParam);
     }
 
     for (const [col, expr] of this.filters) {
@@ -566,10 +613,47 @@ export class SkyNodeClient {
   }
 
   /**
-   * Direct PostgREST table query builder (e.g. `skynode.from('students').select('*')`)
+   * Direct PostgREST table query builder (e.g. `skynode.from('students').select('*,classes(name)')`)
    */
   from<T = Record<string, any>>(tableName: string): QueryBuilder<T> {
     return new QueryBuilder<T>(this, tableName);
+  }
+
+  /**
+   * Executes an auto-generated GraphQL query or mutation with PostgreSQL RLS enforcement.
+   */
+  async graphql<T = Record<string, any>>(
+    query: string,
+    variables?: Record<string, any>,
+    options?: { operationName?: string; schema?: string },
+  ): Promise<SkyNodeResult<T>> {
+    const res = await this.request<{ data?: T; errors?: Array<{ message: string }> }>(
+      'POST',
+      '/graphql',
+      {
+        query,
+        variables,
+        operationName: options?.operationName,
+        schema: options?.schema,
+      },
+    );
+    if (res.error) return { data: null, error: res.error };
+
+    const gqlBody = res.data;
+    if (gqlBody?.errors && gqlBody.errors.length > 0) {
+      return {
+        data: (gqlBody.data ?? null) as T | null,
+        error: {
+          message: gqlBody.errors[0]!.message,
+          details: gqlBody.errors,
+        },
+      };
+    }
+
+    return {
+      data: (gqlBody?.data ?? null) as T | null,
+      error: null,
+    };
   }
 
   /**
@@ -603,9 +687,13 @@ export class SkyNodeClient {
         email: string;
         password: string;
         tenant_id?: string;
-      }): Promise<SkyNodeResult<AuthSessionResponse>> => {
-        const res = await this.request<AuthSessionResponse>('POST', '/auth/login', credentials);
-        if (res.data) {
+      }): Promise<SkyNodeResult<AuthSessionResponse | MfaChallengeRequiredResponse>> => {
+        const res = await this.request<AuthSessionResponse | MfaChallengeRequiredResponse>(
+          'POST',
+          '/auth/login',
+          credentials,
+        );
+        if (res.data && 'access_token' in res.data) {
           this.accessToken = res.data.access_token;
           this.refreshToken = res.data.refresh_token;
           this.currentUser = res.data.user;
@@ -697,6 +785,98 @@ export class SkyNodeClient {
 
       verifyEmail: (token: string) =>
         this.request<{ message: string }>('POST', '/auth/verify-email', { token }),
+
+      signInWithOtp: (options: {
+        email: string;
+        redirect_to?: string;
+        tenant_id?: string;
+        create_user?: boolean;
+      }) =>
+        this.request<{ message: string; magic_token?: string; otp_code?: string }>(
+          'POST',
+          '/auth/magic-link',
+          options,
+        ),
+
+      verifyOtp: async (options: {
+        token?: string;
+        email?: string;
+        otp?: string;
+        tenant_id?: string;
+      }): Promise<SkyNodeResult<AuthSessionResponse | MfaChallengeRequiredResponse>> => {
+        const res = await this.request<AuthSessionResponse | MfaChallengeRequiredResponse>(
+          'POST',
+          '/auth/magic-link/verify',
+          options,
+        );
+        if (res.data && 'access_token' in res.data) {
+          this.accessToken = res.data.access_token;
+          this.refreshToken = res.data.refresh_token;
+          this.currentUser = res.data.user;
+          this.activeTenantId = res.data.active_tenant?.tenant_id ?? null;
+          this.persistSession();
+        }
+        return res;
+      },
+
+      getProviders: () =>
+        this.request<{
+          providers: Array<{ provider: string; label: string; category: string; enabled: boolean }>;
+        }>('GET', '/auth/providers'),
+
+      getOAuthUrl: (
+        provider: 'google' | 'github' | 'discord',
+        options?: { redirect_to?: string; tenant_id?: string },
+      ) => {
+        const qs = new URLSearchParams();
+        if (options?.redirect_to) qs.set('redirect_to', options.redirect_to);
+        if (options?.tenant_id) qs.set('tenant_id', options.tenant_id);
+        const s = qs.toString();
+        return `${this.url}/auth/oauth/${provider}${s ? `?${s}` : ''}`;
+      },
+
+      mfa: {
+        getStatus: () =>
+          this.request<{ enabled: boolean; verified_at: string | null; remaining_backup_codes: number }>(
+            'GET',
+            '/auth/mfa/status',
+          ),
+        enroll: () =>
+          this.request<{ factor_id: string; secret: string; otpauth_uri: string }>(
+            'POST',
+            '/auth/mfa/enroll',
+            {},
+          ),
+        verify: (code: string) =>
+          this.request<{ enabled: true; backup_codes: string[] }>('POST', '/auth/mfa/verify', {
+            code,
+          }),
+        challenge: async (options: {
+          mfa_token: string;
+          code: string;
+          tenant_id?: string;
+        }): Promise<SkyNodeResult<AuthSessionResponse>> => {
+          const res = await this.request<AuthSessionResponse>('POST', '/auth/mfa/challenge', options);
+          if (res.data) {
+            this.accessToken = res.data.access_token;
+            this.refreshToken = res.data.refresh_token;
+            this.currentUser = res.data.user;
+            this.activeTenantId = res.data.active_tenant?.tenant_id ?? null;
+            this.persistSession();
+          }
+          return res;
+        },
+        unenroll: (code: string) =>
+          this.request<{ enabled: false }>('POST', '/auth/mfa/unenroll', { code }),
+      },
+
+      sessions: {
+        list: () => this.request<ActiveSession[]>('GET', '/auth/sessions'),
+        revoke: (sessionId: string) =>
+          this.request('DELETE', `/auth/sessions/${encodeURIComponent(sessionId)}`),
+        revokeOthers: (scope: 'others' | 'all' = 'others') =>
+          this.request<{ revokedCount: number }>('DELETE', `/auth/sessions?scope=${scope}`),
+      },
     };
   }
 

@@ -6,9 +6,18 @@ import {
   ConflictException,
   Logger,
 } from '@nestjs/common';
+import { PoolClient } from 'pg';
 import { ProjectConnectionManager } from '../database-studio/project-connection.manager';
 import { RealtimeService } from '../realtime/realtime.service';
 import type { ResolvedApiContext } from './guards/tenant-api.guard';
+import {
+  assertSafeSqlIdent,
+  buildJsonObjectSql,
+  ForeignKeyEdge,
+  parseSelectClause,
+  RelationSelect,
+  resolveForeignKeyEdge,
+} from './utils/query-parser.util';
 
 @Injectable()
 export class ApiGatewayService {
@@ -71,8 +80,10 @@ export class ApiGatewayService {
     col: string,
     rawVal: string,
     values: any[],
+    tableAlias?: string,
   ): string | null {
-    const safeCol = `"${this.sanitizeIdentifier(col)}"`;
+    const safeColName = this.sanitizeIdentifier(col);
+    const safeCol = tableAlias ? `"${tableAlias}"."${safeColName}"` : `"${safeColName}"`;
 
     if (rawVal === 'is.null') {
       return `${safeCol} IS NULL`;
@@ -113,6 +124,22 @@ export class ApiGatewayService {
       values.push(rawVal.slice(6));
       return `${safeCol} ILIKE $${values.length}`;
     }
+    if (rawVal.startsWith('fts.')) {
+      values.push(rawVal.slice(4));
+      return `to_tsvector('english', COALESCE(${safeCol}::text, '')) @@ websearch_to_tsquery('english', $${values.length})`;
+    }
+    if (rawVal.startsWith('plfts.')) {
+      values.push(rawVal.slice(6));
+      return `to_tsvector('english', COALESCE(${safeCol}::text, '')) @@ plainto_tsquery('english', $${values.length})`;
+    }
+    if (rawVal.startsWith('phfts.')) {
+      values.push(rawVal.slice(6));
+      return `to_tsvector('english', COALESCE(${safeCol}::text, '')) @@ phraseto_tsquery('english', $${values.length})`;
+    }
+    if (rawVal.startsWith('wfts.')) {
+      values.push(rawVal.slice(5));
+      return `to_tsvector('english', COALESCE(${safeCol}::text, '')) @@ websearch_to_tsquery('english', $${values.length})`;
+    }
     if (rawVal.startsWith('in.(') && rawVal.endsWith(')')) {
       const items = rawVal
         .slice(4, -1)
@@ -132,21 +159,183 @@ export class ApiGatewayService {
     return `${safeCol} = $${values.length}`;
   }
 
-  private buildWhereClause(queryParams: Record<string, any>, values: any[]): string {
+  private collectFilterClauses(
+    queryParams: Record<string, any>,
+    values: any[],
+    tableAlias?: string,
+  ): string[] {
     const whereClauses: string[] = [];
-    const reservedKeys = new Set(['select', 'limit', 'offset', 'order', 'schema', 'pk', 'apikey']);
+    const reservedKeys = new Set([
+      'select',
+      'limit',
+      'offset',
+      'order',
+      'schema',
+      'pk',
+      'apikey',
+      'search',
+      'q',
+      'searchCols',
+    ]);
 
     for (const [key, val] of Object.entries(queryParams)) {
       if (reservedKeys.has(key) || typeof val !== 'string') continue;
-      const clause = this.parseFilterOperator(key, val, values);
+      const clause = this.parseFilterOperator(key, val, values, tableAlias);
       if (clause) whereClauses.push(clause);
     }
 
+    return whereClauses;
+  }
+
+  private buildWhereClause(queryParams: Record<string, any>, values: any[]): string {
+    const whereClauses = this.collectFilterClauses(queryParams, values);
     return whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
   }
 
+  private collectRelationTables(
+    schema: string,
+    relations: RelationSelect[],
+  ): Array<{ schema: string; table: string }> {
+    return relations.flatMap((r) => [
+      { schema, table: r.targetTable },
+      ...this.collectRelationTables(schema, r.relations),
+    ]);
+  }
+
+  private async fetchForeignKeysForTables(
+    client: PoolClient,
+    pairs: Array<{ schema: string; table: string }>,
+  ): Promise<ForeignKeyEdge[]> {
+    if (pairs.length === 0) return [];
+    const tableNames = Array.from(new Set(pairs.map((p) => p.table)));
+    const res = await client.query<ForeignKeyEdge>(
+      `
+      SELECT
+        con.conname AS constraint_name,
+        src_ns.nspname AS src_schema,
+        src_tbl.relname AS src_table,
+        src_att.attname AS src_col,
+        ref_ns.nspname AS ref_schema,
+        ref_tbl.relname AS ref_table,
+        ref_att.attname AS ref_col
+      FROM pg_constraint con
+      JOIN pg_class src_tbl ON src_tbl.oid = con.conrelid
+      JOIN pg_namespace src_ns ON src_ns.oid = src_tbl.relnamespace
+      JOIN pg_attribute src_att ON src_att.attrelid = con.conrelid AND src_att.attnum = con.conkey[1]
+      JOIN pg_class ref_tbl ON ref_tbl.oid = con.confrelid
+      JOIN pg_namespace ref_ns ON ref_ns.oid = ref_tbl.relnamespace
+      JOIN pg_attribute ref_att ON ref_att.attrelid = con.confrelid AND ref_att.attnum = con.confkey[1]
+      WHERE con.contype = 'f'
+        AND (src_tbl.relname = ANY($1::text[]) OR ref_tbl.relname = ANY($1::text[]))
+      `,
+      [tableNames],
+    );
+    return res.rows;
+  }
+
+  private buildRelationSubquery(
+    relation: RelationSelect,
+    parentAlias: string,
+    parentSchema: string,
+    parentTable: string,
+    edges: ForeignKeyEdge[],
+    apiRole: ResolvedApiContext['apiRole'],
+    aliasCounter: { idx: number },
+  ): string {
+    const edge = resolveForeignKeyEdge(
+      edges,
+      parentSchema,
+      parentTable,
+      relation.targetTable,
+      relation.fkHint,
+    );
+    const safeTargetSchema = this.validateSchemaAccess(edge.targetSchema, apiRole);
+    const safeTargetTable = assertSafeSqlIdent(edge.targetTable);
+    const safeFromCol = assertSafeSqlIdent(edge.fromColumn);
+    const safeTargetCol = assertSafeSqlIdent(edge.targetColumn);
+    const relAlias = `_rel_${aliasCounter.idx++}`;
+
+    const nestedSubqueries = relation.relations.map((nested) => ({
+      alias: nested.alias,
+      sql: this.buildRelationSubquery(
+        nested,
+        relAlias,
+        safeTargetSchema,
+        safeTargetTable,
+        edges,
+        apiRole,
+        aliasCounter,
+      ),
+    }));
+
+    const jsonExpr = buildJsonObjectSql(relAlias, relation.columns, nestedSubqueries);
+
+    if (edge.direction === 'many_to_one') {
+      return `(SELECT ${jsonExpr} FROM "${safeTargetSchema}"."${safeTargetTable}" AS "${relAlias}" WHERE "${relAlias}"."${safeTargetCol}" = "${parentAlias}"."${safeFromCol}" LIMIT 1)`;
+    }
+
+    return `COALESCE((SELECT jsonb_agg(${jsonExpr}) FROM "${safeTargetSchema}"."${safeTargetTable}" AS "${relAlias}" WHERE "${relAlias}"."${safeTargetCol}" = "${parentAlias}"."${safeFromCol}"), '[]'::jsonb)`;
+  }
+
+  private async buildSearchFilterClause(
+    client: PoolClient,
+    schema: string,
+    table: string,
+    queryParams: Record<string, any>,
+    values: any[],
+    tableAlias?: string,
+  ): Promise<string | null> {
+    const rawSearch = queryParams.search ?? queryParams.q;
+    if (typeof rawSearch !== 'string' || !rawSearch.trim()) {
+      return null;
+    }
+
+    const searchTerm = rawSearch.trim();
+    let targetCols: string[] = [];
+
+    if (typeof queryParams.searchCols === 'string' && queryParams.searchCols.trim()) {
+      targetCols = queryParams.searchCols
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean)
+        .map((c) => this.sanitizeIdentifier(c));
+    } else {
+      const colRes = await client.query<{ column_name: string }>(
+        `SELECT column_name
+         FROM information_schema.columns
+         WHERE table_schema = $1
+           AND table_name = $2
+           AND (
+             data_type IN ('text', 'character varying', 'character')
+             OR udt_name IN ('text', 'varchar', 'bpchar', 'citext', 'name')
+           )
+         ORDER BY ordinal_position`,
+        [schema, table],
+      );
+      targetCols = colRes.rows.map((r) => r.column_name).filter((c) => /^[a-zA-Z0-9_]+$/.test(c));
+    }
+
+    if (targetCols.length === 0) {
+      return 'FALSE';
+    }
+
+    const docParts = targetCols.map((c) =>
+      tableAlias ? `COALESCE("${tableAlias}"."${c}"::text, '')` : `COALESCE("${c}"::text, '')`,
+    );
+    const docExpr = docParts.length === 1 ? docParts[0]! : `concat_ws(' ', ${docParts.join(', ')})`;
+
+    values.push(searchTerm);
+    const tsParam = `$${values.length}`;
+    const escapedLike = searchTerm.replace(/[%_\\]/g, '\\$&');
+    values.push(`%${escapedLike}%`);
+    const likeParam = `$${values.length}`;
+
+    return `(to_tsvector('english', ${docExpr}) @@ websearch_to_tsquery('english', ${tsParam}) OR ${docExpr} ILIKE ${likeParam} ESCAPE '\\')`;
+  }
+
   /**
-   * PostgREST style GET querying with filters, ordering, pagination, select, and strict RLS enforcement.
+   * PostgREST style GET querying with filters, foreign key joins, full-text search,
+   * ordering, pagination, select, and strict RLS enforcement.
    */
   async getRows(
     ctx: ResolvedApiContext,
@@ -157,19 +346,14 @@ export class ApiGatewayService {
     const safeSchema = this.validateSchemaAccess(schema, ctx.apiRole);
     const safeTable = this.sanitizeIdentifier(tableName);
 
-    let colSql = '*';
-    if (queryParams.select && typeof queryParams.select === 'string') {
-      const cols = queryParams.select
-        .split(',')
-        .map((c) => c.trim())
-        .filter((c) => c.length > 0);
-      if (cols.length > 0 && cols[0] !== '*') {
-        colSql = cols.map((c) => `"${this.sanitizeIdentifier(c)}"`).join(', ');
-      }
-    }
-
-    const values: any[] = [];
-    const whereSql = this.buildWhereClause(queryParams, values);
+    const parsedSelect = parseSelectClause(
+      typeof queryParams.select === 'string' ? queryParams.select : undefined,
+    );
+    const hasRelations = parsedSelect.relations.length > 0;
+    const hasSearch =
+      (typeof queryParams.search === 'string' && queryParams.search.trim().length > 0) ||
+      (typeof queryParams.q === 'string' && queryParams.q.trim().length > 0);
+    const baseAlias = hasRelations ? '_base' : undefined;
 
     let orderSql = '';
     if (queryParams.order && typeof queryParams.order === 'string') {
@@ -177,7 +361,10 @@ export class ApiGatewayService {
       const col = parts[0]?.trim();
       const dir = parts[1]?.toLowerCase() === 'desc' ? 'DESC' : 'ASC';
       if (col) {
-        orderSql = `ORDER BY "${this.sanitizeIdentifier(col)}" ${dir}`;
+        const safeOrderCol = this.sanitizeIdentifier(col);
+        orderSql = baseAlias
+          ? `ORDER BY "${baseAlias}"."${safeOrderCol}" ${dir}`
+          : `ORDER BY "${safeOrderCol}" ${dir}`;
       }
     }
 
@@ -190,9 +377,63 @@ export class ApiGatewayService {
         ctx.projectRef,
         ctx,
         async (client) => {
+          const values: any[] = [];
+          const whereClauses = this.collectFilterClauses(queryParams, values, baseAlias);
+
+          if (hasSearch) {
+            const searchClause = await this.buildSearchFilterClause(
+              client,
+              safeSchema,
+              safeTable,
+              queryParams,
+              values,
+              baseAlias,
+            );
+            if (searchClause) {
+              whereClauses.push(searchClause);
+            }
+          }
+
+          const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+          let colSql = '*';
+          if (hasRelations) {
+            const edges = await this.fetchForeignKeysForTables(client, [
+              { schema: safeSchema, table: safeTable },
+              ...this.collectRelationTables(safeSchema, parsedSelect.relations),
+            ]);
+
+            const aliasCounter = { idx: 0 };
+            const baseSelectParts = parsedSelect.baseColumns.map((col) =>
+              col === '*' ? `"${baseAlias}".*` : `"${baseAlias}"."${col}"`,
+            );
+            const relSelectParts = parsedSelect.relations.map((rel) => {
+              const subSql = this.buildRelationSubquery(
+                rel,
+                baseAlias!,
+                safeSchema,
+                safeTable,
+                edges,
+                ctx.apiRole,
+                aliasCounter,
+              );
+              return `${subSql} AS "${rel.alias}"`;
+            });
+            colSql = [...baseSelectParts, ...relSelectParts].join(', ');
+          } else if (
+            parsedSelect.baseColumns.length > 0 &&
+            !(parsedSelect.baseColumns.length === 1 && parsedSelect.baseColumns[0] === '*')
+          ) {
+            colSql = parsedSelect.baseColumns.map((c) => `"${c}"`).join(', ');
+          }
+
+          const fromSql = baseAlias
+            ? `FROM "${safeSchema}"."${safeTable}" AS "${baseAlias}"`
+            : `FROM "${safeSchema}"."${safeTable}"`;
+
           const sql = `
             SELECT ${colSql}
-            FROM "${safeSchema}"."${safeTable}"
+            ${fromSql}
             ${whereSql}
             ${orderSql}
             LIMIT ${limit} OFFSET ${offset};
@@ -200,7 +441,7 @@ export class ApiGatewayService {
 
           const countSql = `
             SELECT count(*)::int AS total
-            FROM "${safeSchema}"."${safeTable}"
+            ${fromSql}
             ${whereSql};
           `;
 
@@ -221,7 +462,7 @@ export class ApiGatewayService {
   }
 
   /**
-   * Get single record by ID / primary key with strict RLS enforcement.
+   * Get single record by ID / primary key with optional relation joins and strict RLS enforcement.
    */
   async getRowById(
     ctx: ResolvedApiContext,
@@ -229,10 +470,14 @@ export class ApiGatewayService {
     tableName: string,
     id: string,
     pkCol = 'id',
+    selectStr?: string,
   ) {
     const safeSchema = this.validateSchemaAccess(schema, ctx.apiRole);
     const safeTable = this.sanitizeIdentifier(tableName);
     const safePk = this.sanitizeIdentifier(pkCol);
+    const parsedSelect = parseSelectClause(selectStr);
+    const hasRelations = parsedSelect.relations.length > 0;
+    const baseAlias = hasRelations ? '_base' : undefined;
 
     try {
       return await this.connectionManager.withTenantTransaction(
@@ -240,10 +485,45 @@ export class ApiGatewayService {
         ctx.projectRef,
         ctx,
         async (client) => {
+          let colSql = '*';
+          if (hasRelations) {
+            const edges = await this.fetchForeignKeysForTables(client, [
+              { schema: safeSchema, table: safeTable },
+              ...this.collectRelationTables(safeSchema, parsedSelect.relations),
+            ]);
+            const aliasCounter = { idx: 0 };
+            const baseParts = parsedSelect.baseColumns.map((col) =>
+              col === '*' ? `"${baseAlias}".*` : `"${baseAlias}"."${col}"`,
+            );
+            const relParts = parsedSelect.relations.map((rel) => {
+              const subSql = this.buildRelationSubquery(
+                rel,
+                baseAlias!,
+                safeSchema,
+                safeTable,
+                edges,
+                ctx.apiRole,
+                aliasCounter,
+              );
+              return `${subSql} AS "${rel.alias}"`;
+            });
+            colSql = [...baseParts, ...relParts].join(', ');
+          } else if (
+            parsedSelect.baseColumns.length > 0 &&
+            !(parsedSelect.baseColumns.length === 1 && parsedSelect.baseColumns[0] === '*')
+          ) {
+            colSql = parsedSelect.baseColumns.map((c) => `"${c}"`).join(', ');
+          }
+
+          const fromSql = baseAlias
+            ? `FROM "${safeSchema}"."${safeTable}" AS "${baseAlias}"`
+            : `FROM "${safeSchema}"."${safeTable}"`;
+          const pkExpr = baseAlias ? `"${baseAlias}"."${safePk}"` : `"${safePk}"`;
+
           const sql = `
-            SELECT *
-            FROM "${safeSchema}"."${safeTable}"
-            WHERE "${safePk}" = $1
+            SELECT ${colSql}
+            ${fromSql}
+            WHERE ${pkExpr} = $1
             LIMIT 1;
           `;
           const res = await client.query(sql, [id]);

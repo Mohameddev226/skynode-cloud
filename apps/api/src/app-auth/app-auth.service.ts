@@ -44,6 +44,18 @@ export interface TenantMembershipSummary {
   permissions: string[];
 }
 
+export interface MfaChallengeResponse {
+  mfa_required: true;
+  mfa_token: string;
+  expires_in: number;
+  factors: Array<'totp'>;
+}
+
+export interface SessionMeta {
+  userAgent?: string;
+  ip?: string;
+}
+
 export interface TokenPair {
   access_token: string;
   refresh_token: string;
@@ -126,13 +138,36 @@ export class AppAuthService {
     };
   }
 
-  private async withProjectClient<T>(
+  async resolveProjectForOwner(
+    identifier: string,
+    ownerId?: string,
+  ): Promise<{ id: string; ref: string; slug: string; creds: ProjectDbCredentials }> {
+    const resolved = await this.resolveProject(identifier);
+    if (!ownerId) return resolved;
+
+    const owned = await this.prisma.project.findFirst({
+      where: {
+        id: resolved.id,
+        ownerId,
+        status: { not: 'DELETED' },
+      },
+      select: { id: true },
+    });
+    if (!owned) {
+      throw new ForbiddenException('You do not own this project');
+    }
+    return resolved;
+  }
+
+  async withProjectClient<T>(
     projectIdentifier: string,
-    fn: (client: PoolClient, resolvedRef: string) => Promise<T>,
+    fn: (client: PoolClient, resolvedRef: string, project: { id: string; ref: string; slug: string }) => Promise<T>,
   ): Promise<T> {
     const resolved = await this.resolveProject(projectIdentifier);
     try {
-      return await this.connManager.withClient(resolved.creds, (client) => fn(client, resolved.ref));
+      return await this.connManager.withClient(resolved.creds, (client) =>
+        fn(client, resolved.ref, { id: resolved.id, ref: resolved.ref, slug: resolved.slug }),
+      );
     } catch (err: any) {
       if (err instanceof HttpException) throw err;
       this.logger.error(
@@ -143,6 +178,22 @@ export class AppAuthService {
         err?.message ? `Authentication database error: ${err.message}` : 'Authentication database error',
       );
     }
+  }
+
+  signMfaChallengeToken(userId: string, projectRef: string): string {
+    return jwt.sign({ sub: userId, type: 'mfa_challenge' }, this.getJwtSecret(projectRef), {
+      expiresIn: 300,
+      issuer: `skynode:${projectRef}`,
+      algorithm: 'HS256',
+    });
+  }
+
+  verifyMfaChallengeToken(token: string, projectRef: string): { userId: string } {
+    const payload = this.verifyToken(token, projectRef);
+    if (payload['type'] !== 'mfa_challenge' || !payload.sub) {
+      throw new UnauthorizedException('Invalid MFA challenge token');
+    }
+    return { userId: payload.sub };
   }
 
   private signAccessToken(payload: Record<string, unknown>, projectRef: string): string {
@@ -182,7 +233,7 @@ export class AppAuthService {
     return { payload, projectRef: resolved.ref };
   }
 
-  private async ensureSchema(client: PoolClient, projectRef?: string): Promise<void> {
+  async ensureSchema(client: PoolClient, projectRef?: string): Promise<void> {
     await ensureProjectDataPlaneSchema(client, {
       ref: projectRef,
       logger: this.logger,
@@ -293,6 +344,7 @@ export class AppAuthService {
     email: string,
     password: string,
     fullName?: string,
+    sessionMeta?: SessionMeta,
   ): Promise<TokenPair> {
     return this.withProjectClient(projectIdentifier, async (client, projectRef) => {
       await this.ensureSchema(client, projectRef);
@@ -331,9 +383,16 @@ export class AppAuthService {
       const expiresAt = new Date(Date.now() + this.REFRESH_TOKEN_TTL * 1000);
 
       await client.query(
-        `INSERT INTO auth.sessions (id, user_id, refresh_token, refresh_token_expires_at)
-         VALUES ($1, $2, $3, $4)`,
-        [sessionId, user.id, refreshToken, expiresAt],
+        `INSERT INTO auth.sessions (id, user_id, refresh_token, refresh_token_expires_at, user_agent, ip)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          sessionId,
+          user.id,
+          refreshToken,
+          expiresAt,
+          sessionMeta?.userAgent ?? null,
+          sessionMeta?.ip ?? null,
+        ],
       );
 
       const tokens = this.buildTokenPair(user, sessionId, projectRef, [], null);
@@ -342,67 +401,107 @@ export class AppAuthService {
     });
   }
 
+  async issueSessionForUser(
+    client: PoolClient,
+    projectRef: string,
+    user: AppUser,
+    requestedTenantIdentifier?: string,
+    sessionMeta?: SessionMeta,
+  ): Promise<TokenPair> {
+    const memberships = await this.fetchUserMemberships(client, user.id);
+
+    let activeTenant: TenantMembershipSummary | null = null;
+    if (requestedTenantIdentifier) {
+      activeTenant =
+        memberships.find(
+          (m) =>
+            m.tenant_id === requestedTenantIdentifier ||
+            m.tenant_slug === requestedTenantIdentifier,
+        ) ?? null;
+      if (!activeTenant) {
+        throw new ForbiddenException('User is not an active member of the requested tenant');
+      }
+    } else if (memberships.length > 0) {
+      activeTenant = memberships[0]!;
+    }
+
+    await client.query(
+      'UPDATE auth.users SET last_sign_in_at = NOW(), updated_at = NOW() WHERE id = $1',
+      [user.id],
+    );
+
+    const sessionId = randomUUID();
+    const refreshToken = randomBytes(48).toString('base64url');
+    const expiresAt = new Date(Date.now() + this.REFRESH_TOKEN_TTL * 1000);
+
+    await client.query(
+      `INSERT INTO auth.sessions (id, user_id, active_tenant_id, refresh_token, refresh_token_expires_at, user_agent, ip)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        sessionId,
+        user.id,
+        activeTenant?.tenant_id ?? null,
+        refreshToken,
+        expiresAt,
+        sessionMeta?.userAgent ?? null,
+        sessionMeta?.ip ?? null,
+      ],
+    );
+
+    const tokens = this.buildTokenPair(user, sessionId, projectRef, memberships, activeTenant);
+    tokens.refresh_token = refreshToken;
+    return tokens;
+  }
+
   async login(
     projectIdentifier: string,
     email: string,
     password: string,
     requestedTenantIdentifier?: string,
-  ): Promise<TokenPair> {
+    sessionMeta?: SessionMeta,
+  ): Promise<TokenPair | MfaChallengeResponse> {
     return this.withProjectClient(projectIdentifier, async (client, projectRef) => {
       await this.ensureSchema(client, projectRef);
 
       const normalizedEmail = email.trim().toLowerCase();
-      const result = await client.query<AppUser & { encrypted_password: string }>(
-        `SELECT id, email, full_name, email_confirmed_at, created_at, updated_at,
-                last_sign_in_at, is_banned, encrypted_password
-         FROM auth.users WHERE LOWER(email) = $1`,
+      const result = await client.query<
+        AppUser & { encrypted_password: string | null; mfa_enabled?: boolean }
+      >(
+        `SELECT u.id, u.email, u.full_name, u.email_confirmed_at, u.created_at, u.updated_at,
+                u.last_sign_in_at, u.is_banned, u.encrypted_password,
+                COALESCE(m.enabled, FALSE) AS mfa_enabled
+         FROM auth.users u
+         LEFT JOIN auth.user_mfa m ON m.user_id = u.id
+         WHERE LOWER(u.email) = $1`,
         [normalizedEmail],
       );
 
       const user = result.rows[0];
       if (!user) throw new UnauthorizedException('Invalid email or password');
       if (user.is_banned) throw new UnauthorizedException('Account suspended');
+      if (!user.encrypted_password || user.encrypted_password.startsWith('!')) {
+        throw new UnauthorizedException('Password sign-in not configured for this account; use Magic Link or OAuth');
+      }
 
       const valid = await argon2.verify(user.encrypted_password, password);
       if (!valid) throw new UnauthorizedException('Invalid email or password');
 
-      // Load active tenant memberships
-      const memberships = await this.fetchUserMemberships(client, user.id);
-
-      let activeTenant: TenantMembershipSummary | null = null;
-      if (requestedTenantIdentifier) {
-        activeTenant =
-          memberships.find(
-            (m) =>
-              m.tenant_id === requestedTenantIdentifier ||
-              m.tenant_slug === requestedTenantIdentifier,
-          ) ?? null;
-        if (!activeTenant) {
-          throw new ForbiddenException('User is not an active member of the requested tenant');
-        }
-      } else if (memberships.length > 0) {
-        activeTenant = memberships[0]!;
+      if (user.mfa_enabled) {
+        return {
+          mfa_required: true,
+          mfa_token: this.signMfaChallengeToken(user.id, projectRef),
+          expires_in: 300,
+          factors: ['totp'],
+        };
       }
 
-      // Update last_sign_in_at
-      await client.query(
-        'UPDATE auth.users SET last_sign_in_at = NOW(), updated_at = NOW() WHERE id = $1',
-        [user.id],
+      return this.issueSessionForUser(
+        client,
+        projectRef,
+        user,
+        requestedTenantIdentifier,
+        sessionMeta,
       );
-
-      const sessionId = randomUUID();
-      const refreshToken = randomBytes(48).toString('base64url');
-      const expiresAt = new Date(Date.now() + this.REFRESH_TOKEN_TTL * 1000);
-
-      await client.query(
-        `INSERT INTO auth.sessions (id, user_id, active_tenant_id, refresh_token, refresh_token_expires_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [sessionId, user.id, activeTenant?.tenant_id ?? null, refreshToken, expiresAt],
-      );
-
-      const tokens = this.buildTokenPair(user, sessionId, projectRef, memberships, activeTenant);
-      tokens.refresh_token = refreshToken;
-      return tokens;
     });
   }
 
@@ -617,12 +716,17 @@ export class AppAuthService {
     newPassword: string,
   ): Promise<void> {
     await this.withProjectClient(projectIdentifier, async (client) => {
-      const result = await client.query<{ encrypted_password: string }>(
+      const result = await client.query<{ encrypted_password: string | null }>(
         'SELECT encrypted_password FROM auth.users WHERE id = $1',
         [userId],
       );
       const user = result.rows[0];
       if (!user) throw new NotFoundException('User not found');
+      if (!user.encrypted_password || user.encrypted_password.startsWith('!')) {
+        throw new BadRequestException(
+          'This account uses passwordless or OAuth sign-in; use password reset to set a password.',
+        );
+      }
 
       const valid = await argon2.verify(user.encrypted_password, currentPassword);
       if (!valid) throw new UnauthorizedException('Current password is incorrect');
@@ -789,14 +893,17 @@ export class AppAuthService {
     projectIdentifier: string,
     page = 1,
     limit = 20,
-  ): Promise<{ users: AppUser[]; total: number }> {
+  ): Promise<{ users: Array<AppUser & { mfa_enabled?: boolean }>; total: number }> {
     return this.withProjectClient(projectIdentifier, async (client, projectRef) => {
       await this.ensureSchema(client, projectRef);
       const offset = (page - 1) * limit;
-      const usersResult = await client.query<AppUser>(
-        `SELECT id, email, full_name, email_confirmed_at, created_at, updated_at,
-                last_sign_in_at, is_banned
-         FROM auth.users ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
+      const usersResult = await client.query<AppUser & { mfa_enabled?: boolean }>(
+        `SELECT u.id, u.email, u.full_name, u.email_confirmed_at, u.created_at, u.updated_at,
+                u.last_sign_in_at, u.is_banned,
+                COALESCE(m.enabled, FALSE) AS mfa_enabled
+         FROM auth.users u
+         LEFT JOIN auth.user_mfa m ON m.user_id = u.id
+         ORDER BY u.created_at DESC LIMIT $1 OFFSET $2`,
         [limit, offset],
       );
       const countResult = await client.query<{ count: string }>(

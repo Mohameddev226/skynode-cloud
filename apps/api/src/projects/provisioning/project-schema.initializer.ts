@@ -39,13 +39,26 @@ async function isDataPlaneSchemaReady(client: Pick<PoolClient, 'query'>): Promis
          WHERE table_schema = 'auth'
            AND table_name IN (
              'users', 'tenants', 'tenant_roles', 'tenant_permissions',
-             'tenant_users', 'tenant_invitations', 'project_settings', 'sessions'
-           )) = 8
+             'tenant_users', 'tenant_invitations', 'project_settings', 'sessions',
+             'magic_links', 'auth_providers', 'oauth_identities', 'oauth_states', 'user_mfa'
+           )) = 13
         AND EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'auth'
             AND table_name = 'sessions'
             AND column_name = 'active_tenant_id'
+        )
+        AND EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'auth'
+            AND table_name = 'sessions'
+            AND column_name = 'user_agent'
+        )
+        AND EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'auth'
+            AND table_name = 'users'
+            AND column_name = 'avatar_url'
         )
         AND (SELECT COUNT(DISTINCT p.proname)
              FROM pg_proc p
@@ -419,15 +432,116 @@ async function runSchemaInitWithLock(
       logger,
     );
 
-    // Upgrade existing auth.sessions tables cleanly
+    // Upgrade existing auth.sessions & auth.users tables cleanly
     await client
       .query(
         `
       ALTER TABLE auth.sessions
         ADD COLUMN IF NOT EXISTS active_tenant_id UUID REFERENCES auth.tenants(id) ON DELETE SET NULL;
+      ALTER TABLE auth.sessions
+        ADD COLUMN IF NOT EXISTS user_agent TEXT;
+      ALTER TABLE auth.sessions
+        ADD COLUMN IF NOT EXISTS ip TEXT;
+      ALTER TABLE auth.users
+        ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+      ALTER TABLE auth.users
+        ALTER COLUMN encrypted_password DROP NOT NULL;
     `,
       )
       .catch(() => {});
+
+    // 4B. Phase 6 Auth Extensions: Magic Links, OAuth Providers/Identities/States, TOTP MFA
+    await ensureAuthTable(
+      client,
+      'magic_links',
+      `
+      CREATE TABLE IF NOT EXISTS auth.magic_links (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        email TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        otp_hash TEXT NOT NULL,
+        redirect_to TEXT,
+        tenant_id TEXT,
+        attempts INT NOT NULL DEFAULT 0,
+        expires_at TIMESTAMPTZ NOT NULL,
+        consumed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+      logger,
+    );
+
+    await ensureAuthTable(
+      client,
+      'auth_providers',
+      `
+      CREATE TABLE IF NOT EXISTS auth.auth_providers (
+        provider TEXT PRIMARY KEY,
+        enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        client_id TEXT,
+        client_secret_enc TEXT,
+        scopes TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+        redirect_url TEXT,
+        config JSONB NOT NULL DEFAULT '{}',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+      logger,
+    );
+
+    await ensureAuthTable(
+      client,
+      'oauth_identities',
+      `
+      CREATE TABLE IF NOT EXISTS auth.oauth_identities (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        provider_user_id TEXT NOT NULL,
+        email TEXT,
+        profile JSONB NOT NULL DEFAULT '{}',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT uq_oauth_identity UNIQUE (provider, provider_user_id)
+      );
+    `,
+      logger,
+    );
+
+    await ensureAuthTable(
+      client,
+      'oauth_states',
+      `
+      CREATE TABLE IF NOT EXISTS auth.oauth_states (
+        state_hash TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        redirect_to TEXT,
+        tenant_id TEXT,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+      logger,
+    );
+
+    await ensureAuthTable(
+      client,
+      'user_mfa',
+      `
+      CREATE TABLE IF NOT EXISTS auth.user_mfa (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
+        secret_enc TEXT NOT NULL,
+        backup_codes_hashes JSONB NOT NULL DEFAULT '[]',
+        enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        verified_at TIMESTAMPTZ,
+        last_used_step BIGINT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+      logger,
+    );
 
     // 5. Indexes
     await runBatchWith42501Fallback(
@@ -443,6 +557,10 @@ async function runSchemaInitWithLock(
         `CREATE INDEX IF NOT EXISTS idx_tenant_users_role_id ON auth.tenant_users(role_id);`,
         `CREATE INDEX IF NOT EXISTS idx_tenant_invitations_token ON auth.tenant_invitations(token);`,
         `CREATE INDEX IF NOT EXISTS idx_tenant_invitations_email ON auth.tenant_invitations(email);`,
+        `CREATE INDEX IF NOT EXISTS idx_magic_links_email ON auth.magic_links(email);`,
+        `CREATE INDEX IF NOT EXISTS idx_magic_links_token_hash ON auth.magic_links(token_hash);`,
+        `CREATE INDEX IF NOT EXISTS idx_oauth_identities_user_id ON auth.oauth_identities(user_id);`,
+        `CREATE INDEX IF NOT EXISTS idx_oauth_states_expires_at ON auth.oauth_states(expires_at);`,
       ],
       logger,
       'Auth index init',
