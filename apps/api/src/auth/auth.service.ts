@@ -15,6 +15,15 @@ import { REDIS_CLIENT } from '../redis/redis.module';
 import { MailService } from '../mail/mail.service';
 import type Redis from 'ioredis';
 import {
+  GITHUB_MOCK_CODE,
+  GITHUB_MOCK_EMAIL,
+  GithubLoginError,
+  MOCK_GITHUB_IDENTITY,
+  VerifiedGithubIdentity,
+  fetchVerifiedGithubIdentity,
+  resolveGithubOAuthMode,
+} from './github-oauth';
+import {
   RegisterDto,
   LoginDto,
   ChangePasswordDto,
@@ -450,90 +459,47 @@ export class AuthService {
   }
 
   /**
-   * Handle GitHub OAuth callback: exchanges code for user profile,
-   * finds or registers the platform user, and creates a session.
+   * Completes "Continue with GitHub" and opens a platform session.
+   *
+   * The mode comes from configuration only (see github-oauth.ts), never from the
+   * code: with real credentials every code is exchanged with GitHub, and the
+   * local mock exists only in an explicitly configured local development setup.
+   * Only GitHub's verified primary email is trusted.
+   *
+   * An existing account is signed in only when its email is already verified on
+   * SkyNode. Otherwise someone could register a victim's email with a password of
+   * their own and keep access after the victim first signs in with GitHub.
    */
   async handleGitHubCallback(code: string, ip: string, userAgent: string) {
-    let email = '';
-    let name = '';
-    let avatarUrl = '';
+    const env = process.env;
+    const mode = resolveGithubOAuthMode(env);
 
-    const clientId = process.env.GITHUB_CLIENT_ID;
-    const clientSecret = process.env.GITHUB_CLIENT_SECRET;
-
-    if (clientId && clientSecret && code && !code.startsWith('mock_')) {
-      // 1. Exchange code for access token
-      const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          client_id: clientId,
-          client_secret: clientSecret,
-          code,
-        }),
+    let identity: VerifiedGithubIdentity;
+    if (mode === 'real') {
+      identity = await fetchVerifiedGithubIdentity({
+        clientId: (env.GITHUB_CLIENT_ID ?? '').trim(),
+        clientSecret: (env.GITHUB_CLIENT_SECRET ?? '').trim(),
+        code,
       });
-
-      const tokenData = (await tokenRes.json()) as any;
-      if (!tokenData?.access_token) {
-        throw new BadRequestException(
-          tokenData?.error_description || 'Failed to exchange GitHub authorization code',
+      if (identity.email === GITHUB_MOCK_EMAIL) {
+        throw new GithubLoginError(
+          'blocked_identity',
+          `GitHub user ${identity.login} maps to the retired mock account`,
         );
       }
-
-      const accessToken = tokenData.access_token;
-
-      // 2. Fetch GitHub user profile
-      const userRes = await fetch('https://api.github.com/user', {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'User-Agent': 'SkyNode-Cloud',
-        },
-      });
-
-      if (!userRes.ok) {
-        throw new BadRequestException('Failed to fetch user profile from GitHub');
+    } else if (mode === 'mock') {
+      if (code !== GITHUB_MOCK_CODE) {
+        throw new GithubLoginError('state', 'unexpected code in local mock mode');
       }
-
-      const ghUser = (await userRes.json()) as any;
-      name = ghUser.name || ghUser.login || 'GitHub User';
-      avatarUrl = ghUser.avatar_url || '';
-      email = ghUser.email || '';
-
-      // If email is private on GitHub, fetch from /user/emails
-      if (!email) {
-        const emailsRes = await fetch('https://api.github.com/user/emails', {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'User-Agent': 'SkyNode-Cloud',
-          },
-        });
-        if (emailsRes.ok) {
-          const emails = (await emailsRes.json()) as any[];
-          const primary = emails.find((e: any) => e.primary && e.verified) || emails[0];
-          if (primary) email = primary.email;
-        }
-      }
-
-      if (!email) {
-        email = `${ghUser.login}@users.noreply.github.com`;
-      }
+      this.logger.warn('GitHub sign-in MOCK used — local development only');
+      identity = MOCK_GITHUB_IDENTITY;
     } else {
-      // Local development simulation mode when GitHub OAuth credentials aren't set
-      this.logger.log('Executing GitHub OAuth in local development mode');
-      email = 'github.developer@skynode.dev';
-      name = 'GitHub Developer';
-      avatarUrl = 'https://avatars.githubusercontent.com/u/9919?v=4';
+      throw new GithubLoginError('not_configured', 'GitHub sign-in is not configured');
     }
 
-    email = email.toLowerCase().trim();
-
-    // 3. Find or create user
-    let user = await this.prisma.platformUser.findUnique({
-      where: { email },
-    });
+    const email = identity.email;
+    let user = await this.prisma.platformUser.findUnique({ where: { email } });
+    let created = false;
 
     if (!user) {
       // Create user with a secure randomized password
@@ -543,26 +509,44 @@ export class AuthService {
       const userCount = await this.prisma.platformUser.count();
       const role = userCount === 0 ? 'ADMIN' : 'MEMBER';
 
-      user = await this.prisma.platformUser.create({
-        data: {
-          email,
-          name: name || 'GitHub User',
-          passwordHash,
-          avatarUrl: avatarUrl || null,
-          role,
-          emailVerified: true,
-        },
-      });
-      this.logger.log(`New user registered via GitHub: ${user.email}`);
-    } else {
-      // Update avatar or name if not set
-      const updateData: any = {
+      try {
+        user = await this.prisma.platformUser.create({
+          data: {
+            email,
+            name: identity.name || 'GitHub User',
+            passwordHash,
+            avatarUrl: identity.avatarUrl,
+            role,
+            emailVerified: true,
+          },
+        });
+        created = true;
+        this.logger.log(`New user registered via GitHub: ${user.email}`);
+      } catch (err: any) {
+        if (err?.code !== 'P2002') throw err;
+        // Created concurrently (e.g. a double-submitted callback): treat as existing.
+        user = await this.prisma.platformUser.findUnique({ where: { email } });
+        if (!user) throw err;
+      }
+    }
+
+    if (!created) {
+      if (!user.emailVerified) {
+        this.logger.warn(
+          `GitHub sign-in refused for ${user.email}: the existing account's email is not verified`,
+        );
+        throw new GithubLoginError(
+          'account_exists_unverified',
+          'existing account with an unverified email',
+        );
+      }
+      const updateData: Record<string, unknown> = {
         lastLoginAt: new Date(),
         failedLogins: 0,
         lockedUntil: null,
       };
-      if (!user.avatarUrl && avatarUrl) updateData.avatarUrl = avatarUrl;
-      if (!user.name && name) updateData.name = name;
+      if (!user.avatarUrl && identity.avatarUrl) updateData.avatarUrl = identity.avatarUrl;
+      if (!user.name && identity.name) updateData.name = identity.name;
 
       user = await this.prisma.platformUser.update({
         where: { id: user.id },

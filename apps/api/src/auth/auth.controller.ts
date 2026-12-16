@@ -28,6 +28,21 @@ import {
 } from './dto';
 import { AuthGuard } from '../common/guards/auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import {
+  GITHUB_LOGIN_MESSAGES,
+  GITHUB_MOCK_CODE,
+  GITHUB_STATE_COOKIE,
+  GITHUB_STATE_COOKIE_PATH,
+  GITHUB_STATE_TTL_MS,
+  GithubLoginError,
+  GithubLoginFailure,
+  apiBaseUrl,
+  generateOAuthState,
+  isMockRequestedButRefused,
+  logSafe,
+  oauthStatesMatch,
+  resolveGithubOAuthMode,
+} from './github-oauth';
 
 const COOKIE_NAME = 'skynode_session';
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -49,6 +64,29 @@ function clearSessionCookie(res: Response) {
     sameSite: IS_PROD ? 'none' : 'lax',
     path: '/',
   });
+}
+
+/**
+ * The OAuth state cookie only travels to the GitHub routes. SameSite=Lax is
+ * enough (GitHub returns the browser with a top-level GET) and keeps it off
+ * cross-site sub-requests.
+ */
+function oauthStateCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: IS_PROD || apiBaseUrl(process.env).startsWith('https://'),
+    sameSite: 'lax' as const,
+    path: GITHUB_STATE_COOKIE_PATH,
+  };
+}
+
+function dashboardBaseUrl(): string {
+  return (process.env.DASHBOARD_URL || 'http://localhost:3000').replace(/\/+$/, '');
+}
+
+/** Errors are shown on the dashboard's login page; only fixed messages are ever sent. */
+function githubLoginErrorUrl(failure: GithubLoginFailure): string {
+  return `${dashboardBaseUrl()}/login?error=${encodeURIComponent(GITHUB_LOGIN_MESSAGES[failure])}`;
 }
 
 @ApiTags('Auth')
@@ -93,28 +131,61 @@ export class AuthController {
   @Get('github')
   @ApiOperation({ summary: 'Initiate GitHub OAuth login' })
   githubLogin(@Res() res: Response) {
-    const clientId = process.env.GITHUB_CLIENT_ID;
-    const apiUrl = process.env.API_URL || 'http://localhost:4000';
-    const redirectUri = `${apiUrl}/api/v1/auth/github/callback`;
-
-    if (!clientId) {
-      this.logger.log('GITHUB_CLIENT_ID not configured, initiating dev simulation');
-      return res.redirect(`${apiUrl}/api/v1/auth/github/callback?code=mock_github_dev`);
+    const env = process.env;
+    if (isMockRequestedButRefused(env)) {
+      this.logger.error(
+        'GITHUB_OAUTH_MOCK=true is ignored: the mock only runs with NODE_ENV=development on a loopback API_URL',
+      );
+    }
+    const mode = resolveGithubOAuthMode(env);
+    if (mode === 'disabled') {
+      this.logger.warn('GitHub sign-in requested, but GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET are not configured');
+      return res.redirect(githubLoginErrorUrl('not_configured'));
     }
 
-    const githubAuthUrl = `https://github.com/login/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=user:email`;
-    return res.redirect(githubAuthUrl);
+    // CSRF protection: the callback must present the same random value as this cookie.
+    const state = generateOAuthState();
+    res.cookie(GITHUB_STATE_COOKIE, state, { ...oauthStateCookieOptions(), maxAge: GITHUB_STATE_TTL_MS });
+    const callbackUrl = `${apiBaseUrl(env)}/api/v1/auth/github/callback`;
+
+    if (mode === 'mock') {
+      this.logger.warn('GitHub sign-in MOCK — local development only');
+      return res.redirect(`${callbackUrl}?${new URLSearchParams({ code: GITHUB_MOCK_CODE, state })}`);
+    }
+
+    const query = new URLSearchParams({
+      client_id: (env.GITHUB_CLIENT_ID ?? '').trim(),
+      redirect_uri: callbackUrl,
+      scope: 'user:email',
+      state,
+    });
+    return res.redirect(`https://github.com/login/oauth/authorize?${query}`);
   }
 
   @Get('github/callback')
   @ApiOperation({ summary: 'GitHub OAuth callback' })
   async githubCallback(
-    @Query('code') code: string,
+    @Query('code') code: unknown,
+    @Query('state') state: unknown,
+    @Query('error') oauthError: unknown,
     @Req() req: Request,
     @Res() res: Response,
   ) {
-    const dashboardUrl = process.env.DASHBOARD_URL || 'http://localhost:3000';
+    const expectedState = req.cookies?.[GITHUB_STATE_COOKIE];
+    // Single use: the state cookie is cleared whatever happens next.
+    res.clearCookie(GITHUB_STATE_COOKIE, oauthStateCookieOptions());
+
     try {
+      if (!oauthStatesMatch(expectedState, state)) {
+        throw new GithubLoginError('state', 'missing or mismatched OAuth state');
+      }
+      if (oauthError !== undefined) {
+        throw new GithubLoginError('denied', `GitHub returned error=${logSafe(oauthError)}`);
+      }
+      if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{1,255}$/.test(code)) {
+        throw new GithubLoginError('state', 'missing or malformed authorization code');
+      }
+
       const ip = req.ip || req.socket.remoteAddress || 'unknown';
       const userAgent = (req.headers['user-agent'] as string) || '';
 
@@ -122,12 +193,14 @@ export class AuthController {
 
       setSessionCookie(res, result.token, result.expiresAt);
 
-      return res.redirect(`${dashboardUrl}/projects`);
+      return res.redirect(`${dashboardBaseUrl()}/projects`);
     } catch (err: any) {
-      this.logger.error(`GitHub OAuth failed: ${err.message}`, err.stack);
-      return res.redirect(
-        `${dashboardUrl}/login?error=${encodeURIComponent(err.message || 'GitHub login failed')}`,
-      );
+      if (err instanceof GithubLoginError) {
+        this.logger.warn(`GitHub sign-in refused [${err.failure}]: ${err.detail}`);
+        return res.redirect(githubLoginErrorUrl(err.failure));
+      }
+      this.logger.error(`GitHub sign-in failed: ${err?.message}`, err?.stack);
+      return res.redirect(githubLoginErrorUrl('upstream'));
     }
   }
 
