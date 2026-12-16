@@ -15,7 +15,11 @@ import { PoolClient } from 'pg';
 import * as argon2 from 'argon2';
 import * as jwt from 'jsonwebtoken';
 import { createHash, randomBytes, randomUUID } from 'crypto';
-import { ProjectConnectionManager, ProjectDbCredentials } from '../database-studio/project-connection.manager';
+import {
+  ProjectConnectionManager,
+  ProjectDbCredentials,
+  projectDatabaseUnavailable,
+} from '../database-studio/project-connection.manager';
 import { PrismaService } from '../prisma/prisma.service';
 import { decrypt } from '../common/utils/crypto.util';
 import { ensureProjectDataPlaneSchema } from '../projects/provisioning/project-schema.initializer';
@@ -105,22 +109,17 @@ export class AppAuthService {
       },
     });
     if (!project) throw new NotFoundException(`Project ${identifier} not found`);
+    // Only ACTIVE projects have a verified database of their own; never serve anything else.
+    if (project.status !== 'ACTIVE') throw projectDatabaseUnavailable();
 
-    let passwordPlain = '';
-    let forceFallback = false;
+    let passwordPlain: string;
     try {
       passwordPlain = decrypt(project.dbPasswordEnc);
     } catch (decErr: any) {
-      if (this.connManager.hasFallbackPool?.()) {
-        this.logger.warn(
-          `Could not decrypt dbPasswordEnc for project ${project.ref} (${decErr?.message}); falling back to shared DB pool.`,
-        );
-        forceFallback = true;
-      } else {
-        throw new InternalServerErrorException(
-          'Unable to decrypt project database credentials. Check ENCRYPTION_KEY configuration.',
-        );
-      }
+      this.logger.warn(
+        `Could not decrypt the database password of project ${project.ref} (${decErr?.message}); refusing its requests.`,
+      );
+      throw projectDatabaseUnavailable();
     }
 
     return {
@@ -133,7 +132,6 @@ export class AppAuthService {
         database: project.dbName,
         user: project.dbUser,
         password: passwordPlain,
-        forceFallback,
       },
     };
   }

@@ -325,7 +325,7 @@ describeWithDatabase('SqlEditorService against PostgreSQL', () => {
       const creds = A.credentials;
       const attempts: ProjectDbCredentials[] = [
         { ...creds, password: 'wrong-password' },
-        { ...creds, forceFallback: true },
+        { ...creds, password: '' }, // stored password could not be decrypted
         { ...creds, database: 'skynode_proj_doesnotexist', user: 'proj_doesnotexist_admin' }, // shared-mode project
         { ...creds, database: projects[1]!.dbName }, // mismatched database and role
       ];

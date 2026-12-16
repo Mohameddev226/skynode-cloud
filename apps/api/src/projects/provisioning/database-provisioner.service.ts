@@ -1,8 +1,9 @@
-import { Injectable, Logger, InternalServerErrorException } from '@nestjs/common';
+import { Injectable, Logger, InternalServerErrorException, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Client, Pool } from 'pg';
+import { Client, Pool, PoolClient } from 'pg';
 import { randomBytes } from 'crypto';
 import { ensureProjectDataPlaneSchema } from './project-schema.initializer';
+import { ProjectConnectionManager, ProjectDbCredentials } from '../../database-studio/project-connection.manager';
 
 export interface ProvisionResult {
   ref: string;
@@ -13,17 +14,20 @@ export interface ProvisionResult {
   dbPasswordPlain: string;
 }
 
+/** Error code returned when a new project's database could not be created and verified. */
+export const PROJECT_PROVISIONING_FAILED = 'PROJECT_PROVISIONING_FAILED';
+
+const DEFAULT_PROVISIONER_URL = 'postgresql://skynode:skynode@localhost:5432/postgres';
+
 @Injectable()
 export class DatabaseProvisionerService {
   private readonly logger = new Logger(DatabaseProvisionerService.name);
   private provisionerPool: Pool;
+  /** Checks new project databases exactly the way request handling will connect to them. */
+  private readonly verifier: ProjectConnectionManager;
 
   constructor(private readonly config: ConfigService) {
-    const defaultUrl = 'postgresql://skynode:skynode@localhost:5432/postgres';
-    const connectionString =
-      this.config.get<string>('PROVISIONER_DATABASE_URL') ||
-      this.config.get<string>('DATABASE_URL') ||
-      defaultUrl;
+    const connectionString = this.provisionerUrl();
 
     // Connect to maintenance DB
     const isMainSsl =
@@ -33,7 +37,18 @@ export class DatabaseProvisionerService {
       ssl: isMainSsl ? { rejectUnauthorized: false } : undefined,
       max: 5,
       idleTimeoutMillis: 10000,
+      // Without this a database that stops answering would hang project creation forever.
+      connectionTimeoutMillis: 10000,
     });
+    this.verifier = new ProjectConnectionManager(config);
+  }
+
+  private provisionerUrl(): string {
+    return (
+      this.config.get<string>('PROVISIONER_DATABASE_URL') ||
+      this.config.get<string>('DATABASE_URL') ||
+      DEFAULT_PROVISIONER_URL
+    );
   }
 
   /**
@@ -58,91 +73,161 @@ export class DatabaseProvisionerService {
     return randomBytes(length).toString('base64url').slice(0, length);
   }
 
-  /**
-   * Provisions a dedicated PostgreSQL database, schemas, and isolated roles.
-   */
-  async provision(ref: string): Promise<ProvisionResult> {
-    const dbName = `skynode_proj_${ref}`;
-    const adminRole = `proj_${ref}_admin`;
-    const authRole = `proj_${ref}_authenticated`;
-    const anonRole = `proj_${ref}_anon`;
-    const password = this.generateSecurePassword();
-
-    const defaultUrl = 'postgresql://skynode:skynode@localhost:5432/postgres';
-    const connectionString =
-      this.config.get<string>('PROVISIONER_DATABASE_URL') ||
-      this.config.get<string>('DATABASE_URL') ||
-      defaultUrl;
-
+  /** Host and port stored for new projects (DB_HOST/DB_PORT, else the provisioner URL's). */
+  private projectEndpoint(): { host: string; port: number } {
     let host = this.config.get<string>('DB_HOST');
     let port = parseInt(this.config.get<string>('DB_PORT', '5432'), 10);
-
     if (!host) {
       try {
-        const parsed = new URL(connectionString);
+        const parsed = new URL(this.provisionerUrl());
         host = parsed.hostname;
         port = parsed.port ? parseInt(parsed.port, 10) : 5432;
       } catch {
         host = 'localhost';
       }
     }
+    return { host, port };
+  }
+
+  /**
+   * Checks that a project's database can serve requests: the stored credentials log in to the
+   * project's own database as the project's own unprivileged role, and that role can switch to
+   * the project's anon and authenticated roles. Throws 503 otherwise.
+   */
+  async verifyProjectDatabase(credentials: ProjectDbCredentials, ref: string): Promise<void> {
+    await this.verifier.verifyProjectDatabase(credentials, ref);
+  }
+
+  /**
+   * Creates a dedicated PostgreSQL database and roles for a new project and verifies them.
+   *
+   * Either everything succeeds and the database is verified usable, or this throws 503
+   * PROJECT_PROVISIONING_FAILED after removing whatever it created. It never returns
+   * credentials for a database that does not work, so a project can't be saved as ACTIVE
+   * without one (there is no shared-database fallback).
+   */
+  async provision(ref: string): Promise<ProvisionResult> {
+    if (!/^[a-z0-9]{1,40}$/.test(ref)) {
+      throw new InternalServerErrorException('Invalid project reference');
+    }
+    const dbName = `skynode_proj_${ref}`;
+    const adminRole = `proj_${ref}_admin`;
+    const authRole = `proj_${ref}_authenticated`;
+    const anonRole = `proj_${ref}_anon`;
+    const password = this.generateSecurePassword();
+    if (!/^[A-Za-z0-9_-]+$/.test(password)) {
+      throw new InternalServerErrorException('Generated password has an unexpected format');
+    }
+    const { host, port } = this.projectEndpoint();
 
     this.logger.log(`Provisioning database ${dbName} for project ref: ${ref}`);
 
-    let client;
+    const created = { roles: [] as string[], database: false };
+    try {
+      await this.createRolesAndDatabase(dbName, [
+        { name: adminRole, login: true, password },
+        { name: authRole, login: false },
+        { name: anonRole, login: false },
+      ], created);
+      await this.initializeProjectDatabase(ref, dbName, adminRole, authRole, anonRole);
+      await this.verifier.verifyProjectDatabase(
+        { host, port, database: dbName, user: adminRole, password },
+        ref,
+      );
+    } catch (err: any) {
+      const reason = err?.response?.error ?? err?.code ?? err?.message ?? 'unknown error';
+      this.logger.error(`Provisioning ${dbName} failed (${reason}: ${err?.message ?? ''}); removing partial resources`);
+      await this.removePartialProvision(dbName, created);
+      throw new ServiceUnavailableException({
+        message: 'The project database could not be created, so the project was not created. Please try again later.',
+        error: PROJECT_PROVISIONING_FAILED,
+      });
+    }
+
+    this.logger.log(`Provisioned and verified database ${dbName} for project ${ref}`);
+    return {
+      ref,
+      dbHost: host,
+      dbPort: port,
+      dbName,
+      dbUser: adminRole,
+      dbPasswordPlain: password,
+    };
+  }
+
+  /**
+   * Creates the project's roles and database (owned by the admin role) and closes the database
+   * to other roles: CONNECT and TEMPORARY are revoked from PUBLIC so another project's role
+   * cannot connect to it. Records what it created so a failure can be undone.
+   */
+  private async createRolesAndDatabase(
+    dbName: string,
+    roles: Array<{ name: string; login: boolean; password?: string }>,
+    created: { roles: string[]; database: boolean },
+  ): Promise<void> {
+    const adminRole = roles[0]!.name;
+    let client: PoolClient | undefined;
     try {
       client = await this.provisionerPool.connect();
 
-      // Ensure cluster-level adminRole exists before CREATE DATABASE so it can own the DB
-      await client
-        .query(`
-          DO $$
-          BEGIN
-            IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${adminRole}') THEN
-              CREATE ROLE "${adminRole}" WITH LOGIN PASSWORD '${password}';
-            END IF;
-            BEGIN
-              EXECUTE format('GRANT %I TO %I', '${adminRole}', current_user);
-            EXCEPTION WHEN OTHERS THEN NULL;
-            END;
-          END
-          $$;
-        `)
-        .catch(() => {});
-
-      // 1. Create dedicated database owned by adminRole when permitted
-      if (!/^[a-z0-9_]+$/.test(dbName)) {
-        throw new InternalServerErrorException('Invalid database name format');
+      for (const role of roles) {
+        const exists = await client.query('SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1', [role.name]);
+        if (exists.rowCount) {
+          // Refs are random and new; an existing role means a collision or leftovers. Never reuse it.
+          throw new Error(`role ${role.name} already exists`);
+        }
+        await client.query(
+          role.login
+            ? `CREATE ROLE "${role.name}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '${role.password}'`
+            : `CREATE ROLE "${role.name}" NOLOGIN`,
+        );
+        created.roles.push(role.name);
       }
 
+      // Lets the provisioner create the database owned by the admin role and manage its objects.
+      await client
+        .query(`GRANT "${adminRole}" TO CURRENT_USER`)
+        .catch((err: any) => this.logger.debug(`GRANT ${adminRole} TO CURRENT_USER: ${err.message}`));
+
+      const existingDb = await client.query('SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1', [dbName]);
+      if (existingDb.rowCount) {
+        throw new Error(`database ${dbName} already exists`);
+      }
       try {
         await client.query(`CREATE DATABASE "${dbName}" OWNER "${adminRole}"`);
       } catch {
         await client.query(`CREATE DATABASE "${dbName}"`);
       }
+      created.database = true;
       this.logger.log(`Created database: ${dbName}`);
-    } catch (err: any) {
-      this.logger.warn(`Could not create dedicated database ${dbName}: ${err.message}. Project will use shared database schema.`);
+
+      await client.query(`GRANT ALL PRIVILEGES ON DATABASE "${dbName}" TO "${adminRole}"`);
+      await client.query(`REVOKE CONNECT, TEMPORARY ON DATABASE "${dbName}" FROM PUBLIC`);
+      await client.query(`GRANT CONNECT ON DATABASE "${dbName}" TO CURRENT_USER`);
     } finally {
-      if (client) client.release();
+      client?.release();
     }
+  }
 
-    // 2. Connect to the newly created database and initialize schemas and roles
-    let projectDbClient: Client | null = null;
+  /** Connects to the new database as the provisioner and creates schemas, grants and the data plane. */
+  private async initializeProjectDatabase(
+    ref: string,
+    dbName: string,
+    adminRole: string,
+    authRole: string,
+    anonRole: string,
+  ): Promise<void> {
+    const projectConnUrl = new URL(this.provisionerUrl());
+    projectConnUrl.pathname = `/${dbName}`;
+    const isSsl = projectConnUrl.href.includes('render.com') || projectConnUrl.href.includes('sslmode=require');
+
+    const projectDbClient = new Client({
+      connectionString: projectConnUrl.toString(),
+      ssl: isSsl ? { rejectUnauthorized: false } : undefined,
+      connectionTimeoutMillis: 10_000,
+    });
+    projectDbClient.on('error', (err) => this.logger.debug(`Provisioning connection to ${dbName}: ${err.message}`));
     try {
-      const baseUrl =
-        this.config.get<string>('PROVISIONER_DATABASE_URL') ||
-        this.config.get<string>('DATABASE_URL') ||
-        'postgresql://skynode:skynode@localhost:5432/postgres';
-
-      // Replace target database name in connection string
-      const projectConnUrl = baseUrl.replace(/\/[^/?]+(\?|$)/, `/${dbName}$1`);
-      const isSsl = projectConnUrl.includes('render.com') || projectConnUrl.includes('sslmode=require');
-
-      projectDbClient = new Client({
-        connectionString: projectConnUrl,
-        ssl: isSsl ? { rejectUnauthorized: false } : undefined,
-      });
       await projectDbClient.connect();
 
       // Enable extensions if allowed
@@ -157,24 +242,6 @@ export class DatabaseProvisionerService {
       await projectDbClient.query(`CREATE SCHEMA IF NOT EXISTS "public";`);
       await projectDbClient.query(`CREATE SCHEMA IF NOT EXISTS "auth";`);
       await projectDbClient.query(`CREATE SCHEMA IF NOT EXISTS "storage";`);
-
-      // Create isolated roles
-      // Safe sanitization for role names
-      await projectDbClient.query(`
-        DO $$
-        BEGIN
-          IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${adminRole}') THEN
-            CREATE ROLE "${adminRole}" WITH LOGIN PASSWORD '${password}';
-          END IF;
-          IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${authRole}') THEN
-            CREATE ROLE "${authRole}" NOLOGIN;
-          END IF;
-          IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${anonRole}') THEN
-            CREATE ROLE "${anonRole}" NOLOGIN;
-          END IF;
-        END
-        $$;
-      `);
 
       // Grant permissions to admin role
       await projectDbClient.query(`
@@ -193,22 +260,38 @@ export class DatabaseProvisionerService {
       });
 
       this.logger.log(`Initialized schemas, multi-tenant primitives & roles for project ${ref}`);
-    } catch (err: any) {
-      this.logger.warn(`Project database init for ${dbName}: ${err.message}. Project will use shared database connection.`);
     } finally {
-      if (projectDbClient) {
-        await projectDbClient.end().catch(() => {});
-      }
+      await projectDbClient.end().catch(() => {});
     }
+  }
 
-    return {
-      ref,
-      dbHost: host,
-      dbPort: port,
-      dbName,
-      dbUser: adminRole,
-      dbPasswordPlain: password,
-    };
+  /** Undoes a failed provision: drops only the database and roles this attempt created. */
+  private async removePartialProvision(
+    dbName: string,
+    created: { roles: string[]; database: boolean },
+  ): Promise<void> {
+    if (!created.database && created.roles.length === 0) return;
+    let client: PoolClient | undefined;
+    try {
+      client = await this.provisionerPool.connect();
+      if (created.database) {
+        try {
+          await client.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+        } catch {
+          await client.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+        }
+      }
+      for (const role of [...created.roles].reverse()) {
+        await client.query(`DROP ROLE IF EXISTS "${role}"`);
+      }
+    } catch (err: any) {
+      this.logger.error(
+        `Could not remove partial resources for ${dbName} (${err.message}); remove database ${dbName} ` +
+          `and roles ${created.roles.join(', ')} manually`,
+      );
+    } finally {
+      client?.release();
+    }
   }
 
   /**

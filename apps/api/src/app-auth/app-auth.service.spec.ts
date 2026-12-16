@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import {
   ConflictException,
   ForbiddenException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import * as argon2 from 'argon2';
@@ -25,7 +26,6 @@ const mockClient = {
 
 const mockConnManager = {
   withClient: jest.fn((_creds: any, fn: (client: any) => Promise<any>) => fn(mockClient)),
-  hasFallbackPool: jest.fn(() => true),
 };
 
 const mockConfig = {
@@ -319,15 +319,37 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
       });
     });
 
-    it('falls back gracefully to shared DB pool when dbPasswordEnc cannot be decrypted', async () => {
+    it('refuses (503) instead of falling back when dbPasswordEnc cannot be decrypted', async () => {
       const { decrypt } = require('../common/utils/crypto.util');
       (decrypt as jest.Mock).mockImplementationOnce(() => {
         throw new Error('Unsupported state or unable to authenticate data');
       });
-      mockConnManager.hasFallbackPool.mockReturnValueOnce(true);
 
-      const resolved = await service.resolveProject('petromanage');
-      expect(resolved.creds.forceFallback).toBe(true);
+      await expect(service.resolveProject('petromanage')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      // the next call decrypts normally
+      await expect(service.resolveProject('petromanage')).resolves.toMatchObject({
+        creds: { password: 'decrypted-password' },
+      });
     });
+
+    it.each(['PROVISIONING', 'ERROR', 'PAUSED', 'DELETING'])(
+      'refuses (503) data-plane access to a %s project',
+      async (status) => {
+        mockPrisma.project.findFirst.mockResolvedValueOnce({
+          id: 'proj-uuid',
+          ref: 'ptest1234567',
+          slug: 'petromanage',
+          dbHost: 'localhost',
+          dbPort: 5432,
+          dbName: 'skynode_proj_ptest1234567',
+          dbUser: 'proj_ptest1234567_admin',
+          dbPasswordEnc: 'encrypted',
+          status,
+        });
+        const before = mockConnManager.withClient.mock.calls.length;
+        await expect(service.getStats('petromanage')).rejects.toBeInstanceOf(ServiceUnavailableException);
+        expect(mockConnManager.withClient.mock.calls.length).toBe(before);
+      },
+    );
   });
 });

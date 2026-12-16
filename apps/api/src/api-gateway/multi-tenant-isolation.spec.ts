@@ -225,11 +225,27 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
   });
 
   describe('2. ApiGatewayService & ProjectConnectionManager (PostgreSQL RLS & Role Switching)', () => {
+    /**
+     * Answers the connection manager's own checks like a healthy project database: the session
+     * identity check on a new pool's first connection, and the role in effect after SET LOCAL ROLE.
+     */
+    function managerCheckAnswer(sql: string) {
+      if (sql.includes('pg_backend_pid()')) {
+        return { rows: [{ db: creds.database, usr: creds.user, pid: 1, is_super: false, can_create_roles: false }] };
+      }
+      if (sql.trim().startsWith('SELECT current_user')) {
+        return { rows: [{ usr: `proj_${PROJECT_REF}_authenticated` }] };
+      }
+      return null;
+    }
+
     it('executes queries in transaction with set_config claims and SET LOCAL ROLE authenticated', async () => {
       const executedQueries: string[] = [];
       const mockPgClient = {
         query: jest.fn(async (sql: string) => {
           executedQueries.push(sql.trim());
+          const check = managerCheckAnswer(sql);
+          if (check) return check;
           if (sql.includes('count(*)')) return { rows: [{ total: 1 }] };
           if (sql.includes('SELECT')) return { rows: [{ id: 'sale-1', tenant_id: TENANT_A_ID }] };
           return { rows: [] };
@@ -238,7 +254,7 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
       };
 
       const connManager = new ProjectConnectionManager({ get: jest.fn() } as any);
-      jest.spyOn(connManager, 'getPool').mockReturnValue({
+      jest.spyOn(connManager as any, 'getPool').mockReturnValue({
         connect: jest.fn().mockResolvedValue(mockPgClient),
       } as any);
 
@@ -258,8 +274,10 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
       const res = await apiGateway.getRows(ctx, 'public', 'fuel_sales', {});
 
       expect(res.data).toHaveLength(1);
-      expect(executedQueries[0]).toBe('BEGIN');
-      expect(executedQueries[1]).toContain("set_config('request.jwt.claim.tenant_id'");
+      expect(executedQueries[0]).toContain('pg_backend_pid()'); // identity verified before first use
+      const begin = executedQueries.indexOf('BEGIN');
+      expect(begin).toBe(1);
+      expect(executedQueries[begin + 1]).toContain("set_config('request.jwt.claim.tenant_id'");
       expect(executedQueries).toContain(`SET LOCAL ROLE "proj_${PROJECT_REF}_authenticated"`);
       expect(executedQueries[executedQueries.length - 1]).toBe('COMMIT');
       expect(mockPgClient.release).toHaveBeenCalledTimes(1);
@@ -291,6 +309,8 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
       const mockPgClient = {
         query: jest.fn(async (sql: string) => {
           executedQueries.push(sql.trim());
+          const check = managerCheckAnswer(sql);
+          if (check) return check;
           if (sql.includes('INSERT INTO')) {
             const pgErr: any = new Error('new row violates row-level security policy for table "fuel_sales"');
             pgErr.code = '42501';
@@ -302,7 +322,7 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
       };
 
       const connManager = new ProjectConnectionManager({ get: jest.fn() } as any);
-      jest.spyOn(connManager, 'getPool').mockReturnValue({
+      jest.spyOn(connManager as any, 'getPool').mockReturnValue({
         connect: jest.fn().mockResolvedValue(mockPgClient),
       } as any);
 
@@ -324,12 +344,12 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
 
     it('throws NotFoundException and suppresses realtime broadcast when DELETE matches 0 rows due to RLS', async () => {
       const mockPgClient = {
-        query: jest.fn(async () => ({ rows: [] })),
+        query: jest.fn(async (sql: string) => managerCheckAnswer(sql) ?? { rows: [] }),
         release: jest.fn(),
       };
 
       const connManager = new ProjectConnectionManager({ get: jest.fn() } as any);
-      jest.spyOn(connManager, 'getPool').mockReturnValue({
+      jest.spyOn(connManager as any, 'getPool').mockReturnValue({
         connect: jest.fn().mockResolvedValue(mockPgClient),
       } as any);
 
@@ -468,28 +488,30 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
       clearProjectSchemaInitCache('pconcurrent1');
     });
 
-    it('caches unreachable project DBs and routes subsequent queries directly to defaultPool', async () => {
+    it('refuses (503) when a project DB is unreachable, never falls back, and fails fast while it stays down', async () => {
       const connManager = new ProjectConnectionManager({ get: jest.fn() } as any);
-      const fallbackClient = { query: jest.fn(async () => ({ rows: [{ ok: 1 }] })), release: jest.fn() };
-      const connectDefaultSpy = jest.fn().mockResolvedValue(fallbackClient);
-      (connManager as any).defaultPool = { connect: connectDefaultSpy, end: jest.fn() };
+      expect((connManager as any).defaultPool).toBeUndefined();
 
       const projectConnectSpy = jest
         .fn()
         .mockRejectedValue(new Error('database "skynode_proj_missing" does not exist'));
-      jest.spyOn(connManager, 'getPool').mockReturnValue({
+      jest.spyOn(connManager as any, 'getPool').mockReturnValue({
         connect: projectConnectSpy,
+        end: jest.fn().mockResolvedValue(undefined),
       } as any);
+      const work = jest.fn();
 
-      // Call 1: attempts project pool -> fails -> falls back to defaultPool
-      await connManager.withClient(creds, (c) => c.query('SELECT 1'));
+      // Call 1: tries the project pool, fails, refuses the request
+      await expect(connManager.withClient(creds, work)).rejects.toMatchObject({
+        status: 503,
+        response: { error: 'PROJECT_DATABASE_UNAVAILABLE' },
+      });
       expect(projectConnectSpy).toHaveBeenCalledTimes(1);
-      expect(connectDefaultSpy).toHaveBeenCalledTimes(1);
 
-      // Call 2: skips unreachable project pool immediately and goes straight to defaultPool
-      await connManager.withClient(creds, (c) => c.query('SELECT 1'));
+      // Call 2 (within the short back-off): refused again without another connection attempt
+      await expect(connManager.withClient(creds, work)).rejects.toMatchObject({ status: 503 });
       expect(projectConnectSpy).toHaveBeenCalledTimes(1);
-      expect(connectDefaultSpy).toHaveBeenCalledTimes(2);
+      expect(work).not.toHaveBeenCalled();
     });
   });
 });

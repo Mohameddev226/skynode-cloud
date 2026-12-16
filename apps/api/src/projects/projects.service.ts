@@ -9,6 +9,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { DatabaseProvisionerService } from './provisioning/database-provisioner.service';
 import { CreateProjectDto, UpdateProjectDto, CreateProjectApiKeyDto } from './dto/project.dto';
 import { encrypt, decrypt } from '../common/utils/crypto.util';
+import { ProjectDbCredentials, projectDatabaseUnavailable } from '../database-studio/project-connection.manager';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { ConfigService } from '@nestjs/config';
 
@@ -100,7 +101,9 @@ export class ProjectsService {
 
     this.logger.log(`Creating project "${dto.name}" with ref ${ref} and slug ${slug}`);
 
-    // 1. Provision dedicated PostgreSQL database & roles
+    // 1. Provision the project's own PostgreSQL database & roles. provision() verifies the database
+    //    and throws 503 (after removing anything it created) when it cannot, so a project is only
+    //    ever saved, as ACTIVE, with a working database of its own.
     const provisionResult = await this.provisioner.provision(ref);
 
     // 2. Encrypt database password
@@ -111,7 +114,7 @@ export class ProjectsService {
     const tempService = this.generateApiKey('service_role', ref);
 
     // 4. Create Project record and default API keys in transaction
-    const project = await this.prisma.$transaction(async (tx) => {
+    const project = await this.saveProvisionedProject(ref, () => this.prisma.$transaction(async (tx) => {
       const created = await tx.project.create({
         data: {
           ref,
@@ -166,7 +169,7 @@ export class ProjectsService {
       });
 
       return { created, anonKey: derivedAnon, serviceKey: derivedService };
-    });
+    }));
 
     this.logger.log(`Project ${project.created.name} (${project.created.ref}) created and active`);
 
@@ -182,6 +185,22 @@ export class ProjectsService {
       anonKey: project.anonKey || tempAnon.key,
       serviceKey: project.serviceKey || tempService.key,
     };
+  }
+
+  /**
+   * Saves a project whose database was just provisioned. If saving fails, the new database and
+   * roles are removed again so no unreferenced database is left behind.
+   */
+  private async saveProvisionedProject<T>(ref: string, save: () => Promise<T>): Promise<T> {
+    try {
+      return await save();
+    } catch (err: any) {
+      this.logger.error(`Saving project ${ref} failed after provisioning (${err?.message}); removing its database`);
+      await this.provisioner
+        .teardown(ref)
+        .catch((tdErr: any) => this.logger.error(`Cleanup of project ${ref} failed: ${tdErr?.message}`));
+      throw err;
+    }
   }
 
   /**
@@ -436,16 +455,7 @@ export class ProjectsService {
       throw new NotFoundException(`Project "${identifier}" not found`);
     }
 
-    let passwordPlain = '';
-    let forceFallback = false;
-    try {
-      passwordPlain = decrypt(projectRecord.dbPasswordEnc);
-    } catch (decErr: any) {
-      this.logger.warn(
-        `Could not decrypt dbPasswordEnc for project ${projectRecord.ref} (${decErr?.message}); using shared DB fallback.`,
-      );
-      forceFallback = true;
-    }
+    const passwordPlain = this.decryptDbPassword(projectRecord);
 
     const connectionUri = `postgresql://${projectRecord.dbUser}:${passwordPlain}@${projectRecord.dbHost}:${projectRecord.dbPort}/${projectRecord.dbName}`;
 
@@ -455,9 +465,52 @@ export class ProjectsService {
       database: projectRecord.dbName,
       user: projectRecord.dbUser,
       password: passwordPlain,
-      forceFallback,
       connectionUri,
     };
+  }
+
+  /**
+   * Credentials for running queries on the caller's own project database (studio, SQL editor).
+   * Only ACTIVE projects are served; anything else gets 503 PROJECT_DATABASE_UNAVAILABLE. When the
+   * stored password cannot be decrypted the password is empty, which the connection manager
+   * refuses (503) instead of connecting anywhere else.
+   */
+  async getDataPlaneCredentials(identifier: string, ownerId: string): Promise<ProjectDbCredentials> {
+    const projectRecord = await this.prisma.project.findFirst({
+      where: {
+        ownerId,
+        status: { not: 'DELETED' },
+        OR: getProjectOrConditions(identifier),
+      },
+    });
+
+    if (!projectRecord) {
+      throw new NotFoundException(`Project "${identifier}" not found`);
+    }
+    if (projectRecord.status !== 'ACTIVE') {
+      throw projectDatabaseUnavailable();
+    }
+
+    return {
+      host: projectRecord.dbHost,
+      port: projectRecord.dbPort,
+      database: projectRecord.dbName,
+      user: projectRecord.dbUser,
+      password: this.decryptDbPassword(projectRecord),
+    };
+  }
+
+  /** Decrypts the stored project database password; '' (unusable) when that fails. */
+  private decryptDbPassword(projectRecord: { ref: string; dbPasswordEnc: string }): string {
+    try {
+      return decrypt(projectRecord.dbPasswordEnc);
+    } catch (decErr: any) {
+      this.logger.warn(
+        `Could not decrypt the database password of project ${projectRecord.ref} (${decErr?.message}); ` +
+          'its database requests will be refused until ENCRYPTION_KEY is fixed.',
+      );
+      return '';
+    }
   }
 
   /**
@@ -474,17 +527,11 @@ export class ProjectsService {
     if (!projectRecord) {
       throw new NotFoundException(`Project "${identifier}" not found`);
     }
-
-    let passwordPlain = '';
-    let forceFallback = false;
-    try {
-      passwordPlain = decrypt(projectRecord.dbPasswordEnc);
-    } catch (decErr: any) {
-      this.logger.warn(
-        `Could not decrypt dbPasswordEnc for project ${projectRecord.ref} (${decErr?.message}); using shared DB fallback.`,
-      );
-      forceFallback = true;
+    if (projectRecord.status !== 'ACTIVE') {
+      throw projectDatabaseUnavailable();
     }
+
+    const passwordPlain = this.decryptDbPassword(projectRecord);
 
     return {
       id: projectRecord.id,
@@ -496,7 +543,6 @@ export class ProjectsService {
       database: projectRecord.dbName,
       user: projectRecord.dbUser,
       password: passwordPlain,
-      forceFallback,
     };
   }
 

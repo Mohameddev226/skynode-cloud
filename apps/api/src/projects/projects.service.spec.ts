@@ -3,7 +3,7 @@ import { ProjectsService } from './projects.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { DatabaseProvisionerService } from './provisioning/database-provisioner.service';
 import { ConfigService } from '@nestjs/config';
-import { NotFoundException } from '@nestjs/common';
+import { NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { encrypt } from '../common/utils/crypto.util';
 
 describe('ProjectsService', () => {
@@ -87,6 +87,81 @@ describe('ProjectsService', () => {
       expect(res.slug).toBe('dugsihub');
       expect(res.anonKey).toBeDefined();
       expect(res.serviceKey).toBeDefined();
+    });
+
+    it('saves nothing when the project database cannot be provisioned', async () => {
+      mockPrisma.project.findUnique.mockResolvedValue(null);
+      mockProvisioner.provision.mockRejectedValue(
+        new ServiceUnavailableException({ message: 'no database', error: 'PROJECT_PROVISIONING_FAILED' }),
+      );
+
+      await expect(service.create('user-uuid', { name: 'Broken' })).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(mockPrisma.project.create).not.toHaveBeenCalled();
+      expect(mockPrisma.apiKey.create).not.toHaveBeenCalled();
+      expect(mockProvisioner.teardown).not.toHaveBeenCalled();
+    });
+
+    it('removes the new database again when saving the project fails', async () => {
+      mockPrisma.project.findUnique.mockResolvedValue(null);
+      mockProvisioner.provision.mockResolvedValue({
+        ref: 'pabcdef12345',
+        dbHost: 'localhost',
+        dbPort: 5432,
+        dbName: 'skynode_proj_pabcdef12345',
+        dbUser: 'proj_pabcdef12345_admin',
+        dbPasswordPlain: 'super-secret-db-pass-1234',
+      });
+      mockPrisma.project.create.mockRejectedValue(new Error('Unique constraint failed on the fields: (`slug`)'));
+      mockProvisioner.teardown.mockResolvedValue(undefined);
+
+      await expect(service.create('user-uuid', { name: 'Dup' })).rejects.toThrow('Unique constraint');
+      expect(mockProvisioner.teardown).toHaveBeenCalledWith('pabcdef12345');
+    });
+  });
+
+  describe('getDataPlaneCredentials', () => {
+    const record = (status: string, dbPasswordEnc = encrypt('pw-123')) => ({
+      id: 'proj-1',
+      ref: 'p12345678901',
+      dbHost: '127.0.0.1',
+      dbPort: 5432,
+      dbName: 'skynode_proj_p12345678901',
+      dbUser: 'proj_p12345678901_admin',
+      dbPasswordEnc,
+      status,
+    });
+
+    it('returns the credentials of an ACTIVE project, scoped to its owner', async () => {
+      mockPrisma.project.findFirst.mockResolvedValue(record('ACTIVE'));
+      await expect(service.getDataPlaneCredentials('sometrade', 'user-uuid')).resolves.toEqual({
+        host: '127.0.0.1',
+        port: 5432,
+        database: 'skynode_proj_p12345678901',
+        user: 'proj_p12345678901_admin',
+        password: 'pw-123',
+      });
+      expect(mockPrisma.project.findFirst.mock.calls[0][0].where.ownerId).toBe('user-uuid');
+    });
+
+    it.each(['PROVISIONING', 'ERROR', 'PAUSED', 'DELETING'])('refuses (503) a %s project', async (status) => {
+      mockPrisma.project.findFirst.mockResolvedValue(record(status));
+      await expect(service.getDataPlaneCredentials('sometrade', 'user-uuid')).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+    });
+
+    it('returns an unusable empty password (never a fallback) when decryption fails', async () => {
+      mockPrisma.project.findFirst.mockResolvedValue(record('ACTIVE', 'not-a-valid-ciphertext'));
+      const creds = await service.getDataPlaneCredentials('sometrade', 'user-uuid');
+      expect(creds.password).toBe('');
+      expect(creds).not.toHaveProperty('forceFallback');
+    });
+
+    it("returns 404 for another user's project", async () => {
+      mockPrisma.project.findFirst.mockResolvedValue(null);
+      await expect(service.getDataPlaneCredentials('sometrade', 'someone-else')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
     });
   });
 

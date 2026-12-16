@@ -59,18 +59,11 @@ export class DatabaseStudioController {
   }
 
   /**
-   * Helper to resolve project credentials for current user.
+   * Credentials of the caller's own ACTIVE project (404 for other users' projects, 503 when the
+   * project's database is not available). There is no fallback database.
    */
   private async getCredentials(identifier: string, userId: string) {
-    const dbConfig = await this.projectsService.getDatabaseConfig(identifier, userId);
-    return {
-      host: dbConfig.host,
-      port: dbConfig.port,
-      database: dbConfig.database,
-      user: dbConfig.user,
-      password: dbConfig.password,
-      forceFallback: dbConfig.forceFallback,
-    };
+    return this.projectsService.getDataPlaneCredentials(identifier, userId);
   }
 
   @Get('tables')

@@ -181,6 +181,26 @@ export class StartupProvisionerService implements OnApplicationBootstrap {
       for (const project of projects) {
         try {
           const { ref, dbName, dbUser, dbPasswordEnc, name } = project;
+          if (!/^[a-z0-9]+$/.test(ref) || dbName !== `skynode_proj_${ref}` || dbUser !== `proj_${ref}_admin`) {
+            this.logger.error(`[${name}] Unexpected database or role name for project ${ref}; skipping it`);
+            continue;
+          }
+
+          // A project without its own database was running in the old shared-database mode: its data,
+          // if any, is in the platform database. Creating an empty database here would split its data,
+          // so leave it alone; its requests are refused (503) until it is migrated deliberately.
+          const dbExists = await superClient.query(
+            'SELECT 1 FROM pg_database WHERE datname = $1',
+            [dbName],
+          );
+          if (dbExists.rowCount === 0) {
+            this.logger.error(
+              `[${name}] Project ${ref} has no database ${dbName} (it ran in the old shared-database mode). ` +
+                'Its requests are refused until it is migrated; nothing was created.',
+            );
+            continue;
+          }
+
           let dbPassword: string | null = null;
           try {
             dbPassword = decrypt(dbPasswordEnc);
@@ -200,19 +220,10 @@ export class StartupProvisionerService implements OnApplicationBootstrap {
           await this.ensureRole(superClient, authRole, false, null);
           await this.ensureRole(superClient, anonRole, false, null);
 
-          // Ensure database (and assign ownership to project admin role)
-          const dbExists = await superClient.query(
-            'SELECT 1 FROM pg_database WHERE datname = $1',
-            [dbName],
-          );
-          if (dbExists.rowCount === 0) {
-            await superClient.query(`CREATE DATABASE "${dbName}" OWNER "${dbUser}"`);
-            this.logger.log(`[${name}] Created database: ${dbName}`);
-          } else {
-            await superClient
-              .query(`ALTER DATABASE "${dbName}" OWNER TO "${dbUser}"`)
-              .catch(() => {});
-          }
+          // Assign ownership to the project admin role
+          await superClient
+            .query(`ALTER DATABASE "${dbName}" OWNER TO "${dbUser}"`)
+            .catch(() => {});
 
           await superClient.query(
             `GRANT ALL PRIVILEGES ON DATABASE "${dbName}" TO "${dbUser}"`,
@@ -241,13 +252,32 @@ export class StartupProvisionerService implements OnApplicationBootstrap {
             if (projClient) await projClient.end().catch(() => {});
           }
 
-          if (project.status !== 'ACTIVE') {
+          // Mark the project ACTIVE only once its database is verified the way requests will use it.
+          // A failed check never downgrades an ACTIVE project (a passing outage must not lock
+          // projects out); its requests are refused (503) by the connection manager instead.
+          let verified = false;
+          if (dbPassword) {
+            try {
+              await this.provisioner.verifyProjectDatabase(
+                { host: project.dbHost, port: project.dbPort, database: dbName, user: dbUser, password: dbPassword },
+                ref,
+              );
+              verified = true;
+            } catch {
+              // details are logged by the connection manager
+            }
+          }
+          if (!verified) {
+            this.logger.error(`[${name}] Database ${dbName} failed verification; its requests will be refused`);
+            continue;
+          }
+          if (project.status === 'PROVISIONING' || project.status === 'ERROR') {
             await this.prisma.project.update({
               where: { id: project.id },
               data: { status: 'ACTIVE' },
             });
           }
-          this.logger.log(`[${name}] ✓ Provisioned OK`);
+          this.logger.log(`[${name}] ✓ Provisioned and verified`);
         } catch (err: any) {
           this.logger.warn(`Failed to provision project ${project.name}: ${err.message}`);
         }
