@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { devAuthTokensExposedByConfig } from '../common/utils/dev-mode.util';
 
 export interface SendMailOptions {
   to: string;
@@ -11,24 +12,27 @@ export interface SendMailOptions {
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
-  private readonly isDev: boolean;
+  /**
+   * Mail bodies carry one-time secrets (reset links, verification links, sign-in codes).
+   * They are printed only in explicitly configured local development; see devAuthTokensExposed.
+   */
+  private readonly printBodies: boolean;
 
   constructor(private readonly config: ConfigService) {
-    this.isDev = config.get('NODE_ENV', 'development') !== 'production';
+    this.printBodies = devAuthTokensExposedByConfig(config);
   }
 
   async send(options: SendMailOptions): Promise<void> {
-    if (this.isDev) {
+    if (this.printBodies) {
       this.logger.log(`[DEV MAIL] To: ${options.to}`);
       this.logger.log(`[DEV MAIL] Subject: ${options.subject}`);
       this.logger.debug(`[DEV MAIL] Body:\n${options.text ?? options.html}`);
       return;
     }
 
-    // Production: integrate with SMTP/SendGrid/SES here
-    // const smtpHost = this.config.get('SMTP_HOST');
-    // const smtpPort = this.config.get('SMTP_PORT');
-    this.logger.warn('Production mail transport not configured — email not sent');
+    // No transport is implemented yet (integrate SMTP/SendGrid/SES here). Never log the
+    // recipient or the body: the body contains one-time secrets.
+    this.logger.warn(`Mail transport not configured — "${options.subject}" was not sent`);
   }
 
   async sendVerificationEmail(email: string, token: string): Promise<void> {

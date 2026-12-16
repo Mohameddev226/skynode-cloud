@@ -36,6 +36,7 @@ import type {
   AppMagicLinkVerifyDto,
   UpdateAuthProviderDto,
 } from './dto/app-auth.dto';
+import { devAuthTokensExposedByConfig } from '../common/utils/dev-mode.util';
 
 export interface AuthProviderSummary {
   provider: string;
@@ -223,9 +224,10 @@ export class AppAuthExtensionsService {
       const sep = targetBase.includes('?') ? '&' : '?';
       const magicUrl = `${targetBase}${sep}token=${encodeURIComponent(rawToken)}&type=magiclink`;
 
-      await this.mailService?.sendMagicLinkEmail(normalizedEmail, magicUrl, otpCode).catch(() => {});
+      void this.mailService?.sendMagicLinkEmail(normalizedEmail, magicUrl, otpCode).catch(() => {});
 
-      if (this.config.get<string>('NODE_ENV', 'development') !== 'production') {
+      // Development only: see devAuthTokensExposed (never with an unset NODE_ENV).
+      if (devAuthTokensExposedByConfig(this.config)) {
         return {
           message: 'Magic sign-in link and one-time code sent.',
           magic_token: rawToken,

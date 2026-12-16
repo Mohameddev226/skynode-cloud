@@ -435,4 +435,71 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
       );
     });
   });
+
+  describe('one-time tokens are never returned outside explicit local development (C3)', () => {
+    const env: Record<string, string | undefined> = {};
+    let originalGet: ((key: string, defaultVal?: string) => unknown) | undefined;
+
+    beforeEach(() => {
+      originalGet = mockConfig.get.getMockImplementation();
+      mockConfig.get.mockImplementation((key: string, defaultVal?: string) => {
+        if (key === 'JWT_SECRET') return 'test-secret';
+        if (key in env) return env[key];
+        return defaultVal;
+      });
+      mockClient.query.mockImplementation(async (sql: string) => {
+        if (/FROM auth\.users WHERE LOWER\(email\) = \$1/.test(sql)) return { rows: [{ id: 'u1', email: 'victim@example.com' }] };
+        if (/FROM auth\.users WHERE id = \$1/.test(sql)) return { rows: [{ id: 'u1', email: 'victim@example.com' }] };
+        return { rows: [], rowCount: 1 };
+      });
+    });
+
+    afterEach(() => {
+      if (originalGet) mockConfig.get.mockImplementation(originalGet as any);
+      mockClient.query.mockReset();
+      for (const k of Object.keys(env)) delete env[k];
+    });
+
+    it.each([
+      ['NODE_ENV unset', {}],
+      ['NODE_ENV=test', { NODE_ENV: 'test', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'http://localhost:4000' }],
+      ['NODE_ENV=production', { NODE_ENV: 'production', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'http://localhost:4000' }],
+      ['development without AUTH_EXPOSE_DEV_TOKENS', { NODE_ENV: 'development', API_URL: 'http://localhost:4000' }],
+      ['development + flag on a public API_URL', { NODE_ENV: 'development', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'https://api.example.com' }],
+    ])('%s: recover and resend-verification return only a message', async (_label, cfg) => {
+      Object.assign(env, cfg);
+
+      const recover = await service.requestPasswordReset('ptest1234567', 'Victim@Example.com');
+      expect(recover).toEqual({ message: 'If the email exists, password reset instructions were sent.' });
+
+      const resend = await service.resendVerification('ptest1234567', 'u1');
+      expect(resend).toEqual({ message: 'Verification email sent' });
+
+      // A token was still issued (for the e-mail) and stored hashed.
+      const stored = mockClient.query.mock.calls.find(([sql]) => /SET reset_password_token = \$1/.test(sql));
+      expect(stored?.[1]?.[0]).toMatch(/^[a-f0-9]{64}$/);
+    });
+
+    it('unknown email gets the same answer as a known one', async () => {
+      mockClient.query.mockImplementation(async () => ({ rows: [], rowCount: 0 }));
+      await expect(service.requestPasswordReset('ptest1234567', 'nobody@example.com')).resolves.toEqual({
+        message: 'If the email exists, password reset instructions were sent.',
+      });
+      expect(mockClient.query.mock.calls.some(([sql]) => /SET reset_password_token/.test(sql))).toBe(false);
+    });
+
+    it('explicit local development (NODE_ENV=development + AUTH_EXPOSE_DEV_TOKENS=true + localhost) returns the tokens; only their hashes are stored', async () => {
+      Object.assign(env, { NODE_ENV: 'development', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'http://localhost:4000' });
+
+      const recover = await service.requestPasswordReset('ptest1234567', 'victim@example.com');
+      expect(recover.recovery_token).toEqual(expect.any(String));
+      const storedReset = mockClient.query.mock.calls.find(([sql]) => /SET reset_password_token = \$1/.test(sql));
+      expect(storedReset?.[1]?.[0]).not.toBe(recover.recovery_token);
+
+      const resend = await service.resendVerification('ptest1234567', 'u1');
+      expect(resend.verification_token).toEqual(expect.any(String));
+      const storedConfirm = mockClient.query.mock.calls.find(([sql]) => /SET confirmation_token = \$1/.test(sql));
+      expect(storedConfirm?.[1]?.[0]).not.toBe(resend.verification_token);
+    });
+  });
 });

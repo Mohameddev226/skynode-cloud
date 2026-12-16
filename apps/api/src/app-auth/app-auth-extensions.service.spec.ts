@@ -56,12 +56,20 @@ describe('Phase 6 Auth Extensions (Magic Link, OAuth Providers, TOTP MFA, Sessio
     })),
   };
 
+  // Values the mocked ConfigService returns; tests may change them (restored after each test).
+  const configEnv: Record<string, string | undefined> = { NODE_ENV: 'test' };
+  const LOCAL_DEV_TOKENS = { NODE_ENV: 'development', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'http://localhost:4000' };
+  afterEach(() => {
+    for (const k of Object.keys(configEnv)) delete configEnv[k];
+    configEnv.NODE_ENV = 'test';
+  });
+
   const mockConfig = {
     get: jest.fn((key: string, def?: string) => {
       if (key === 'APP_URL') return 'http://localhost:4000';
       if (key === 'DASHBOARD_URL') return 'http://localhost:3000';
       if (key === 'CORS_ORIGINS') return 'http://localhost:3000,https://app.example.com';
-      if (key === 'NODE_ENV') return 'test';
+      if (key in configEnv) return configEnv[key];
       return def;
     }),
   };
@@ -129,7 +137,32 @@ describe('Phase 6 Auth Extensions (Magic Link, OAuth Providers, TOTP MFA, Sessio
   });
 
   describe('Magic Link & Email OTP', () => {
-    it('sends magic link and returns dev token + OTP while blocking untrusted redirects', async () => {
+    it.each([
+      ['NODE_ENV unset', {}],
+      ['NODE_ENV=test', { NODE_ENV: 'test', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'http://localhost:4000' }],
+      ['NODE_ENV=production', { NODE_ENV: 'production', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'http://localhost:4000' }],
+      ['development without AUTH_EXPOSE_DEV_TOKENS', { NODE_ENV: 'development', API_URL: 'http://localhost:4000' }],
+      ['development + flag on a public API_URL', { NODE_ENV: 'development', AUTH_EXPOSE_DEV_TOKENS: 'true', API_URL: 'https://api.example.com' }],
+    ])('C3: %s -> the response never carries the magic token or the one-time code', async (_label, env) => {
+      for (const k of Object.keys(configEnv)) delete configEnv[k];
+      Object.assign(configEnv, env);
+      mockClient.query
+        .mockResolvedValueOnce({ rows: [{ enabled: true, redirect_url: null }] }) // provider cfg
+        .mockResolvedValueOnce({ rowCount: 1 }); // insert magic_links
+
+      const res = await service.sendMagicLink('ptest1234567', { email: 'victim@example.com' });
+
+      expect(res).toEqual({ message: expect.any(String) });
+      // The mail still goes out with a real code; only the HTTP response stays clean.
+      expect(mockMailService.sendMagicLinkEmail).toHaveBeenCalledWith(
+        'victim@example.com',
+        expect.stringContaining('token='),
+        expect.stringMatching(/^\d{6}$/),
+      );
+    });
+
+    it('sends magic link and returns dev token + OTP (explicit local development only) while blocking untrusted redirects', async () => {
+      Object.assign(configEnv, LOCAL_DEV_TOKENS);
       // Mock provider config query for the evil-redirect calls
       mockClient.query
         .mockResolvedValueOnce({ rows: [{ enabled: true, redirect_url: null }] }); // provider cfg for 1st evil call

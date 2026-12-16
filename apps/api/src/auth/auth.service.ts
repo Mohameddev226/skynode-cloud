@@ -9,7 +9,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import * as argon2 from 'argon2';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { MailService } from '../mail/mail.service';
@@ -41,6 +41,15 @@ const ARGON2_OPTIONS: argon2.Options = {
 const SESSION_TTL = 7 * 24 * 60 * 60; // 7 days in seconds
 const MAX_FAILED_LOGINS = 10;
 const LOCKOUT_DURATION_MIN = 30;
+
+const PASSWORD_RESET_PREFIX = 'pwd_reset:';
+const PASSWORD_RESET_USER_PREFIX = 'pwd_reset_user:';
+const PASSWORD_RESET_TTL_SECONDS = 3600;
+
+/** Redis key for a reset token: a SHA-256 hash, so stored keys cannot be used as tokens. */
+export function passwordResetKey(token: string): string {
+  return `${PASSWORD_RESET_PREFIX}${createHash('sha256').update(token).digest('hex')}`;
+}
 
 @Injectable()
 export class AuthService {
@@ -420,9 +429,16 @@ export class AuthService {
       return { message: 'If the email exists, a password reset link has been sent' };
     }
 
+    // Only a hash of the token is stored, and only the newest link per user works.
     const resetToken = randomBytes(32).toString('hex');
-    const resetKey = `pwd_reset:${resetToken}`;
-    await this.redis.setex(resetKey, 3600, user.id); // 1 hour TTL
+    const resetKey = passwordResetKey(resetToken);
+    const userKey = `${PASSWORD_RESET_USER_PREFIX}${user.id}`;
+    const previousKey = await this.redis.get(userKey);
+    const tx = this.redis.multi();
+    if (previousKey?.startsWith(PASSWORD_RESET_PREFIX)) tx.del(previousKey);
+    tx.setex(resetKey, PASSWORD_RESET_TTL_SECONDS, user.id);
+    tx.setex(userKey, PASSWORD_RESET_TTL_SECONDS, resetKey);
+    await tx.exec();
 
     if (this.mailService) {
       this.mailService.sendPasswordResetEmail(user.email, resetToken).catch((err) => {
@@ -438,22 +454,31 @@ export class AuthService {
    * Reset password using token.
    */
   async resetPassword(token: string, newPassword: string) {
-    const resetKey = `pwd_reset:${token}`;
-    const userId = await this.redis.get(resetKey);
+    const invalid = () => new BadRequestException('Invalid or expired password reset token');
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw invalid();
 
-    if (!userId) {
-      throw new BadRequestException('Invalid or expired password reset token');
-    }
+    // Single use: read and delete the token atomically, before anything else happens.
+    const resetKey = passwordResetKey(token);
+    const results = await this.redis.multi().get(resetKey).del(resetKey).exec();
+    const userId = results?.[0]?.[1];
+    if (typeof userId !== 'string' || userId.length === 0) throw invalid();
+
+    const userKey = `${PASSWORD_RESET_USER_PREFIX}${userId}`;
+    if ((await this.redis.get(userKey)) === resetKey) await this.redis.del(userKey);
 
     const passwordHash = await argon2.hash(newPassword, ARGON2_OPTIONS);
 
     await this.prisma.platformUser.update({
       where: { id: userId },
-      data: { passwordHash },
+      data: { passwordHash, failedLogins: 0, lockedUntil: null },
     });
 
-    await this.redis.del(resetKey);
-    this.logger.log(`Password reset completed for user ID: ${userId}`);
+    // Whoever knew the old password (or held a session) is signed out everywhere.
+    const sessions = await this.prisma.session.findMany({ where: { userId }, select: { token: true } });
+    for (const s of sessions) await this.safeRedisDel(`session:${s.token}`);
+    await this.prisma.session.deleteMany({ where: { userId } });
+
+    this.logger.log(`Password reset completed for user ID: ${userId}; ${sessions.length} session(s) revoked`);
 
     return { message: 'Password reset successfully' };
   }

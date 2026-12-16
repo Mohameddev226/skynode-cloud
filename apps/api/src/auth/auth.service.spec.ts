@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { AuthService } from './auth.service';
+import { AuthService, passwordResetKey } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { MailService } from '../mail/mail.service';
@@ -25,10 +25,18 @@ describe('AuthService', () => {
     },
   };
 
+  // Chainable MULTI: records queued commands; exec() returns what the test sets.
+  const mockMulti = {
+    get: jest.fn().mockReturnThis(),
+    del: jest.fn().mockReturnThis(),
+    setex: jest.fn().mockReturnThis(),
+    exec: jest.fn(),
+  };
   const mockRedis = {
     get: jest.fn(),
     setex: jest.fn(),
     del: jest.fn(),
+    multi: jest.fn(() => mockMulti),
   };
 
   const mockMail = {
@@ -179,43 +187,86 @@ describe('AuthService', () => {
   });
 
   describe('forgotPassword', () => {
-    it('should return confirmation message and trigger email if user exists', async () => {
-      mockPrisma.platformUser.findUnique.mockResolvedValue({ id: 'u1', email: 'test@skynode.cloud' });
-      mockRedis.setex.mockResolvedValue('OK');
+    const user = { id: 'u1', email: 'test@skynode.cloud' };
 
-      const res = await service.forgotPassword('test@skynode.cloud');
-      expect(res.message).toContain('password reset link has been sent');
-      expect(mockRedis.setex).toHaveBeenCalled();
-      expect(mockMail.sendPasswordResetEmail).toHaveBeenCalled();
+    it('emails a link but stores only a SHA-256 hash of the token (C3)', async () => {
+      mockPrisma.platformUser.findUnique.mockResolvedValue(user);
+      mockRedis.get.mockResolvedValue(null);
+      mockMulti.exec.mockResolvedValue([]);
+
+      const res = await service.forgotPassword('Test@Skynode.cloud');
+      expect(res).toEqual({ message: 'If the email exists, a password reset link has been sent' });
+
+      const token = mockMail.sendPasswordResetEmail.mock.calls[0][1] as string;
+      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      expect(mockMulti.setex).toHaveBeenCalledWith(passwordResetKey(token), 3600, 'u1');
+      expect(mockMulti.setex).toHaveBeenCalledWith('pwd_reset_user:u1', 3600, passwordResetKey(token));
+      const allArgs = JSON.stringify([...mockMulti.setex.mock.calls, ...mockRedis.setex.mock.calls]);
+      expect(allArgs).not.toContain(token);
+      expect(JSON.stringify(res)).not.toContain(token);
     });
 
-    it('should return confirmation message without throwing if user does not exist', async () => {
+    it('a new request invalidates the previous link (only one active token per user)', async () => {
+      mockPrisma.platformUser.findUnique.mockResolvedValue(user);
+      const previous = passwordResetKey('a'.repeat(64));
+      mockRedis.get.mockResolvedValue(previous);
+      mockMulti.exec.mockResolvedValue([]);
+
+      await service.forgotPassword('test@skynode.cloud');
+      expect(mockRedis.get).toHaveBeenCalledWith('pwd_reset_user:u1');
+      expect(mockMulti.del).toHaveBeenCalledWith(previous);
+    });
+
+    it('unknown email: same message, nothing stored, nothing sent', async () => {
       mockPrisma.platformUser.findUnique.mockResolvedValue(null);
 
       const res = await service.forgotPassword('unknown@skynode.cloud');
-      expect(res.message).toContain('password reset link has been sent');
-      expect(mockRedis.setex).not.toHaveBeenCalled();
+      expect(res).toEqual({ message: 'If the email exists, a password reset link has been sent' });
+      expect(mockRedis.multi).not.toHaveBeenCalled();
+      expect(mockMail.sendPasswordResetEmail).not.toHaveBeenCalled();
     });
   });
 
   describe('resetPassword', () => {
-    it('should throw BadRequestException if token is invalid or expired', async () => {
-      mockRedis.get.mockResolvedValue(null);
+    const token = 'b'.repeat(64);
 
-      await expect(service.resetPassword('bad-token', 'NewPassword123!')).rejects.toThrow(
-        BadRequestException,
-      );
+    it.each(['bad-token', '', 'B'.repeat(64), 'b'.repeat(63), `pwd_reset:${'b'.repeat(64)}`])(
+      'rejects a malformed token %p without touching Redis',
+      async (bad) => {
+        await expect(service.resetPassword(bad, 'NewPassword123!')).rejects.toThrow(BadRequestException);
+        expect(mockRedis.multi).not.toHaveBeenCalled();
+        expect(mockPrisma.platformUser.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects an unknown, expired or already used token', async () => {
+      mockMulti.exec.mockResolvedValue([[null, null], [null, 0]]);
+
+      await expect(service.resetPassword(token, 'NewPassword123!')).rejects.toThrow(BadRequestException);
+      expect(mockMulti.get).toHaveBeenCalledWith(passwordResetKey(token));
+      expect(mockPrisma.platformUser.update).not.toHaveBeenCalled();
     });
 
-    it('should update password and delete token on success', async () => {
-      mockRedis.get.mockResolvedValue('u1');
+    it('consumes the token atomically, sets the password, clears lockout and revokes every session', async () => {
+      mockMulti.exec.mockResolvedValue([[null, 'u1'], [null, 1]]);
+      mockRedis.get.mockResolvedValue(passwordResetKey(token));
       mockPrisma.platformUser.update.mockResolvedValue({ id: 'u1' });
-      mockRedis.del.mockResolvedValue(1);
+      mockPrisma.session.findMany.mockResolvedValue([{ token: 's1' }, { token: 's2' }]);
+      mockPrisma.session.deleteMany.mockResolvedValue({ count: 2 });
 
-      const res = await service.resetPassword('valid-token', 'NewPassword123!');
+      const res = await service.resetPassword(token, 'NewPassword123!');
       expect(res.message).toBe('Password reset successfully');
-      expect(mockPrisma.platformUser.update).toHaveBeenCalled();
-      expect(mockRedis.del).toHaveBeenCalled();
+
+      expect(mockMulti.get).toHaveBeenCalledWith(passwordResetKey(token));
+      expect(mockMulti.del).toHaveBeenCalledWith(passwordResetKey(token));
+      expect(mockRedis.del).toHaveBeenCalledWith('pwd_reset_user:u1');
+      const update = mockPrisma.platformUser.update.mock.calls[0][0];
+      expect(update.where).toEqual({ id: 'u1' });
+      expect(update.data).toMatchObject({ failedLogins: 0, lockedUntil: null });
+      expect(await argon2.verify(update.data.passwordHash, 'NewPassword123!')).toBe(true);
+      expect(mockRedis.del).toHaveBeenCalledWith('session:s1');
+      expect(mockRedis.del).toHaveBeenCalledWith('session:s2');
+      expect(mockPrisma.session.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u1' } });
     });
   });
 });

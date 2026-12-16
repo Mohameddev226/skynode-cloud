@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'crypto';
+import { apiBaseUrl, isLocalDevelopment } from '../common/utils/dev-mode.util';
 
 /**
  * Platform "Continue with GitHub" sign-in: configuration, CSRF `state` handling
@@ -37,22 +38,8 @@ export const GITHUB_MOCK_CODE = 'mock_github_dev';
  */
 export const GITHUB_MOCK_EMAIL = 'github.developer@skynode.dev';
 
-const DEFAULT_API_URL = 'http://localhost:4000';
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-
-export function apiBaseUrl(env: GithubOAuthEnv): string {
-  return (env.API_URL?.trim() || DEFAULT_API_URL).replace(/\/+$/, '');
-}
-
-/** True only for an explicitly configured local development API on a loopback address. */
-export function isLocalDevelopment(env: GithubOAuthEnv): boolean {
-  if (env.NODE_ENV !== 'development') return false;
-  try {
-    return LOOPBACK_HOSTS.has(new URL(apiBaseUrl(env)).hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
+// Shared with the other development-only switches (see common/utils/dev-mode.util.ts).
+export { apiBaseUrl, isLocalDevelopment };
 
 export function resolveGithubOAuthMode(env: GithubOAuthEnv): GithubOAuthMode {
   if (env.GITHUB_OAUTH_MOCK === 'true' && isLocalDevelopment(env)) return 'mock';

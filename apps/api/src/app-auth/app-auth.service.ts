@@ -30,6 +30,7 @@ import {
 import { decrypt } from '../common/utils/crypto.util';
 import { ensureProjectDataPlaneSchema } from '../projects/provisioning/project-schema.initializer';
 import { MailService } from '../mail/mail.service';
+import { devAuthTokensExposedByConfig } from '../common/utils/dev-mode.util';
 
 export interface AppUser {
   id: string;
@@ -781,9 +782,11 @@ export class AppAuthService {
           [tokenHash, res.rows[0].id],
         );
 
-        await this.mailService?.sendPasswordResetEmail(res.rows[0].email, rawToken).catch(() => {});
+        // Not awaited: the response time must not reveal whether the account exists.
+        void this.mailService?.sendPasswordResetEmail(res.rows[0].email, rawToken).catch(() => {});
 
-        if (this.config.get<string>('NODE_ENV', 'development') !== 'production') {
+        // Development only: see devAuthTokensExposed (never with an unset NODE_ENV).
+        if (devAuthTokensExposedByConfig(this.config)) {
           return {
             message: 'If the email exists, password reset instructions were sent.',
             recovery_token: rawToken,
@@ -889,9 +892,10 @@ export class AppAuthService {
         [tokenHash, user.id],
       );
 
-      await this.mailService?.sendVerificationEmail(user.email, rawToken).catch(() => {});
+      void this.mailService?.sendVerificationEmail(user.email, rawToken).catch(() => {});
 
-      if (this.config.get<string>('NODE_ENV', 'development') !== 'production') {
+      // Development only: see devAuthTokensExposed (never with an unset NODE_ENV).
+      if (devAuthTokensExposedByConfig(this.config)) {
         return { message: 'Verification email sent', verification_token: rawToken };
       }
 
