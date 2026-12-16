@@ -52,6 +52,14 @@ export function passwordResetKey(token: string): string {
   return `${PASSWORD_RESET_PREFIX}${createHash('sha256').update(token).digest('hex')}`;
 }
 
+const EMAIL_VERIFY_PREFIX = 'email_verify:';
+const EMAIL_VERIFY_TTL_SECONDS = 24 * 60 * 60;
+
+/** Redis key for an e-mail verification token (hashed like reset tokens). */
+export function emailVerificationKey(token: string): string {
+  return `${EMAIL_VERIFY_PREFIX}${createHash('sha256').update(token).digest('hex')}`;
+}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -116,13 +124,7 @@ export class AuthService {
       select: { id: true, email: true, name: true, role: true, createdAt: true },
     });
 
-    if (this.mailService) {
-      const verifyToken = randomBytes(32).toString('hex');
-      await this.safeRedisSetex(`email_verify:${verifyToken}`, 86400, user.id);
-      this.mailService.sendVerificationEmail(user.email, verifyToken).catch((err) => {
-        this.logger.warn(`Failed to send verification email: ${err.message}`);
-      });
-    }
+    await this.sendVerificationEmail(user.id, user.email);
 
     this.logger.log(`User registered: ${user.email}`);
     return user;
@@ -464,6 +466,48 @@ export class AuthService {
   /**
    * Reset password using token.
    */
+  /** Creates a single-use, 24-hour verification token and e-mails the link (not awaited). */
+  private async sendVerificationEmail(userId: string, email: string): Promise<void> {
+    if (!this.mailService) return;
+    const verifyToken = randomBytes(32).toString('hex');
+    await this.safeRedisSetex(emailVerificationKey(verifyToken), EMAIL_VERIFY_TTL_SECONDS, userId);
+    this.mailService.sendVerificationEmail(email, verifyToken).catch((err) => {
+      this.logger.warn(`Failed to send verification email: ${err.message}`);
+    });
+  }
+
+  /** Confirms the e-mail address of the account the token was issued for. Single use. */
+  async verifyEmail(token: string) {
+    const invalid = () => new BadRequestException('Invalid or expired verification link');
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw invalid();
+
+    const key = emailVerificationKey(token);
+    const results = await this.redis.multi().get(key).del(key).exec();
+    const userId = results?.[0]?.[1];
+    if (typeof userId !== 'string' || userId.length === 0) throw invalid();
+
+    const updated = await this.prisma.platformUser.updateMany({
+      where: { id: userId },
+      data: { emailVerified: true },
+    });
+    if (updated.count === 0) throw invalid();
+
+    this.logger.log(`Email verified for user ID: ${userId}`);
+    return { message: 'Email address verified' };
+  }
+
+  /** Sends a new verification link to the signed-in user, unless the address is verified. */
+  async resendVerificationEmail(userId: string) {
+    const user = await this.prisma.platformUser.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, emailVerified: true },
+    });
+    if (!user) throw new UnauthorizedException('Session is no longer valid');
+    if (user.emailVerified) return { message: 'Email address is already verified' };
+    await this.sendVerificationEmail(user.id, user.email);
+    return { message: 'Verification email sent' };
+  }
+
   async resetPassword(token: string, newPassword: string) {
     const invalid = () => new BadRequestException('Invalid or expired password reset token');
     if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw invalid();

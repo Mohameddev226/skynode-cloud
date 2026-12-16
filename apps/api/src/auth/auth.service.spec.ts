@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { AuthService, passwordResetKey } from './auth.service';
+import { AuthService, emailVerificationKey, passwordResetKey } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { MailService } from '../mail/mail.service';
@@ -14,6 +14,7 @@ describe('AuthService', () => {
       findUnique: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
     session: {
       create: jest.fn(),
@@ -267,6 +268,73 @@ describe('AuthService', () => {
       expect(mockRedis.del).toHaveBeenCalledWith('session:s1');
       expect(mockRedis.del).toHaveBeenCalledWith('session:s2');
       expect(mockPrisma.session.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u1' } });
+    });
+  });
+
+  describe('email verification', () => {
+    const registerUser = async () => {
+      mockPrisma.platformUser.findUnique.mockResolvedValue(null);
+      mockPrisma.platformUser.create.mockResolvedValue({
+        id: 'user-uuid',
+        email: 'new@skynode.cloud',
+        name: 'New User',
+        role: 'MEMBER',
+        createdAt: new Date(),
+      });
+      mockRedis.setex.mockResolvedValue('OK');
+      await service.register({ fullName: 'New User', email: 'new@skynode.cloud', password: 'Password123!' });
+    };
+
+    it('register stores only the hash of the token (24 h) and e-mails the raw token', async () => {
+      await registerUser();
+      expect(mockMail.sendVerificationEmail).toHaveBeenCalledTimes(1);
+      const [to, token] = mockMail.sendVerificationEmail.mock.calls[0];
+      expect(to).toBe('new@skynode.cloud');
+      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      expect(mockRedis.setex).toHaveBeenCalledWith(emailVerificationKey(token), 86400, 'user-uuid');
+      expect(JSON.stringify(mockRedis.setex.mock.calls)).not.toContain(token);
+    });
+
+    it('verifyEmail consumes the token once and marks the address verified', async () => {
+      const token = 'b'.repeat(64);
+      mockMulti.exec.mockResolvedValue([[null, 'user-uuid'], [null, 1]]);
+      mockPrisma.platformUser.updateMany.mockResolvedValue({ count: 1 });
+
+      await expect(service.verifyEmail(token)).resolves.toEqual({ message: 'Email address verified' });
+      expect(mockMulti.get).toHaveBeenCalledWith(emailVerificationKey(token));
+      expect(mockMulti.del).toHaveBeenCalledWith(emailVerificationKey(token));
+      expect(mockPrisma.platformUser.updateMany).toHaveBeenCalledWith({
+        where: { id: 'user-uuid' },
+        data: { emailVerified: true },
+      });
+    });
+
+    it.each([
+      ['an unknown or used token', 'c'.repeat(64), [[null, null], [null, 0]]],
+      ['a malformed token', 'not-a-token', undefined],
+      ['an old raw-token key format', 'email_verify:' + 'd'.repeat(64), undefined],
+    ])('verifyEmail refuses %s with 400', async (_label, token, execResult) => {
+      if (execResult) mockMulti.exec.mockResolvedValue(execResult);
+      await expect(service.verifyEmail(token as string)).rejects.toThrow(BadRequestException);
+      expect(mockPrisma.platformUser.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('verifyEmail refuses a token whose account no longer exists', async () => {
+      mockMulti.exec.mockResolvedValue([[null, 'gone-user'], [null, 1]]);
+      mockPrisma.platformUser.updateMany.mockResolvedValue({ count: 0 });
+      await expect(service.verifyEmail('e'.repeat(64))).rejects.toThrow(BadRequestException);
+    });
+
+    it('resendVerificationEmail sends a new link only while the address is unverified', async () => {
+      mockRedis.setex.mockResolvedValue('OK');
+      mockPrisma.platformUser.findUnique.mockResolvedValueOnce({ id: 'u1', email: 'a@skynode.cloud', emailVerified: false });
+      await expect(service.resendVerificationEmail('u1')).resolves.toEqual({ message: 'Verification email sent' });
+      expect(mockMail.sendVerificationEmail).toHaveBeenCalledWith('a@skynode.cloud', expect.stringMatching(/^[a-f0-9]{64}$/));
+
+      mockMail.sendVerificationEmail.mockClear();
+      mockPrisma.platformUser.findUnique.mockResolvedValueOnce({ id: 'u1', email: 'a@skynode.cloud', emailVerified: true });
+      await expect(service.resendVerificationEmail('u1')).resolves.toEqual({ message: 'Email address is already verified' });
+      expect(mockMail.sendVerificationEmail).not.toHaveBeenCalled();
     });
   });
 });

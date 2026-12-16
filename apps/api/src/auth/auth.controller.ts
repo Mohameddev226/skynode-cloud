@@ -23,6 +23,7 @@ import {
   LoginDto,
   ForgotPasswordDto,
   ResetPasswordDto,
+  VerifyEmailDto,
   UpdateProfileDto,
   ChangePasswordDto,
 } from './dto';
@@ -240,6 +241,27 @@ export class AuthController {
   @ApiResponse({ status: 200, description: 'Password reset successfully' })
   async resetPassword(@Body() dto: ResetPasswordDto) {
     const result = await this.authService.resetPassword(dto.token, dto.newPassword);
+    return { data: result };
+  }
+
+  @Post('verify-email')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ short: { ttl: 60000, limit: 10 } })
+  @ApiOperation({ summary: 'Confirm the account e-mail address with the token from the verification e-mail' })
+  @ApiResponse({ status: 200, description: 'Email address verified' })
+  @ApiResponse({ status: 400, description: 'Invalid or expired verification link' })
+  async verifyEmail(@Body() dto: VerifyEmailDto) {
+    const result = await this.authService.verifyEmail(dto.token);
+    return { data: result };
+  }
+
+  @Post('resend-verification')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(AuthGuard)
+  @Throttle({ short: { ttl: 60000, limit: 3 } })
+  @ApiOperation({ summary: 'Send a new verification e-mail to the signed-in user' })
+  async resendVerification(@CurrentUser() user: { userId: string }) {
+    const result = await this.authService.resendVerificationEmail(user.userId);
     return { data: result };
   }
 

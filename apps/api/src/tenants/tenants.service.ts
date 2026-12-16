@@ -13,6 +13,7 @@ import { ProjectConnectionManager } from '../database-studio/project-connection.
 import { AppAuthService } from '../app-auth/app-auth.service';
 import { ensureProjectDataPlaneSchema } from '../projects/provisioning/project-schema.initializer';
 import { MailService } from '../mail/mail.service';
+import { escapeHtml } from '../mail/smtp.config';
 import type { TenantCallerContext } from './guards/tenant-access.guard';
 import type {
   CreateTenantDto,
@@ -958,7 +959,7 @@ export class TenantsService {
         ?.send({
           to: normalizedEmail,
           subject: `Invitation to join ${tenant.name}`,
-          html: `<p>You have been invited to join <strong>${tenant.name}</strong> as <strong>${role.name}</strong>.</p><p>Invitation Token: <code>${token}</code></p>`,
+          html: `<p>You have been invited to join <strong>${escapeHtml(tenant.name)}</strong> as <strong>${escapeHtml(role.name)}</strong>.</p><p>Invitation Token: <code>${escapeHtml(token)}</code></p>`,
           text: `You have been invited to join ${tenant.name} as ${role.name}. Token: ${token}`,
         })
         .catch(() => {});

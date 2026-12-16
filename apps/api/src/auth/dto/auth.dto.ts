@@ -36,6 +36,13 @@ export class ForgotPasswordDto {
   email: string;
 }
 
+export class VerifyEmailDto {
+  @ApiProperty()
+  @IsString()
+  @MaxLength(128)
+  token: string;
+}
+
 export class ResetPasswordDto {
   @ApiProperty()
   @IsString()
