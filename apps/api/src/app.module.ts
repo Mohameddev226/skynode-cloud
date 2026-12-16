@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { throttlerOptions } from './common/http/rate-limit.config';
 import { APP_GUARD } from '@nestjs/core';
 import { PrismaModule } from './prisma/prisma.module';
 import { RedisModule } from './redis/redis.module';
@@ -36,18 +37,16 @@ import minioConfig from './config/minio.config';
     }),
 
     // ── Rate limiting ────────────────────────────────────────
-    ThrottlerModule.forRoot([
-      {
-        name: 'short',
-        ttl: 1000,   // 1 second
-        limit: 10,
-      },
-      {
-        name: 'long',
-        ttl: 60000,  // 1 minute
-        limit: 100,
-      },
-    ]),
+    // short: 10 requests/second; long: RATE_LIMIT_MAX per RATE_LIMIT_TTL seconds (default
+    // 100 per minute). Per client IP and route; see common/http/rate-limit.config.ts.
+    ThrottlerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) =>
+        throttlerOptions({
+          RATE_LIMIT_TTL: config.get<string>('RATE_LIMIT_TTL'),
+          RATE_LIMIT_MAX: config.get<string>('RATE_LIMIT_MAX'),
+        }),
+    }),
 
     // ── Infrastructure ───────────────────────────────────────
     PrismaModule,

@@ -45,11 +45,9 @@ export class AppAuthController {
 
   private extractSessionMeta(req: Request): SessionMeta {
     const ua = req.headers['user-agent'];
-    const forwarded = req.headers['x-forwarded-for'];
-    const ip =
-      (Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(',')[0]?.trim()) ||
-      req.ip ||
-      undefined;
+    // req.ip honours the configured proxy hops (TRUST_PROXY); the leftmost X-Forwarded-For
+    // entry is whatever the client sent and is not used.
+    const ip = typeof req.ip === 'string' && req.ip ? req.ip.slice(0, 64) : undefined;
     return {
       userAgent: typeof ua === 'string' ? ua.slice(0, 255) : undefined,
       ip,
@@ -57,7 +55,7 @@ export class AppAuthController {
   }
 
   @Post('register')
-  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @Throttle({ short: { limit: 10, ttl: 60000 } })
   async register(@Param('ref') ref: string, @Body() dto: AppRegisterDto, @Req() req: Request) {
     return this.appAuthService.register(
       ref,
@@ -69,7 +67,7 @@ export class AppAuthController {
   }
 
   @Post('login')
-  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @Throttle({ short: { limit: 15, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async login(@Param('ref') ref: string, @Body() dto: AppLoginDto, @Req() req: Request) {
     return this.appAuthService.login(
@@ -84,14 +82,14 @@ export class AppAuthController {
   // ── Magic Link / Email OTP Passwordless Auth ─────────────────────────────
 
   @Post('magic-link')
-  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @Throttle({ short: { limit: 5, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async sendMagicLink(@Param('ref') ref: string, @Body() dto: AppMagicLinkRequestDto) {
     return this.appAuthExtensions.sendMagicLink(ref, dto);
   }
 
   @Post('magic-link/verify')
-  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @Throttle({ short: { limit: 15, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async verifyMagicLink(
     @Param('ref') ref: string,
@@ -205,7 +203,7 @@ export class AppAuthController {
   }
 
   @Post('mfa/challenge')
-  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @Throttle({ short: { limit: 15, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async verifyMfaChallenge(
     @Param('ref') ref: string,
@@ -282,7 +280,7 @@ export class AppAuthController {
   }
 
   @Post('recover')
-  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @Throttle({ short: { limit: 5, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async requestPasswordReset(
     @Param('ref') ref: string,

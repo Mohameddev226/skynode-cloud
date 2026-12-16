@@ -10,6 +10,8 @@ import { TransformInterceptor } from './common/interceptors/transform.intercepto
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { csrfOriginGuard } from './common/middleware/csrf-origin.middleware';
 import { isSharedDeployment, publicExampleSecrets, shortSecrets } from './config/secret-safety';
+import { resolveTrustProxy } from './common/http/rate-limit.config';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -35,11 +37,19 @@ async function bootstrap() {
     if (short.length > 0) logger.warn(`${short.join(', ')} are shorter than 32 characters; use long random values.`);
   }
 
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger: ['log', 'error', 'warn', 'debug', 'verbose'],
   });
 
   const configService = app.get(ConfigService);
+
+  // ── Client addresses behind reverse proxies ──────────────────
+  // req.ip (rate limiting, sessions, audit log) is taken from X-Forwarded-For only for the
+  // configured number of proxy hops; see common/http/rate-limit.config.ts.
+  const trustProxy = resolveTrustProxy(process.env);
+  if (trustProxy.warning) logger.warn(trustProxy.warning);
+  app.set('trust proxy', trustProxy.value);
+  logger.log(`Client IP: ${trustProxy.reason}`);
 
   // ── Security ────────────────────────────────────────────────
   app.use(helmet());
