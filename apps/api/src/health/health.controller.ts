@@ -1,6 +1,7 @@
 import { Controller, Get, Logger, Inject, Optional } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiOkResponse } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
+import { endpointHostPort, resolveS3Settings } from '../config/storage.config';
 import type Redis from 'ioredis';
 import { REDIS_CLIENT } from '../redis/redis.module';
 
@@ -154,10 +155,19 @@ export class HealthController {
 
   private async checkMinio(): Promise<ServiceStatus> {
     try {
-      // Lightweight TCP check to MinIO endpoint
+      // Lightweight TCP check to the configured S3-compatible endpoint (see config/storage.config.ts)
+      const env: Record<string, string | undefined> = {};
+      for (const key of ['NODE_ENV', 'S3_ENDPOINT', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY', 'S3_FORCE_PATH_STYLE', 'S3_REGION',
+        'MINIO_ENDPOINT', 'MINIO_PORT', 'MINIO_USE_SSL', 'MINIO_ACCESS_KEY', 'MINIO_SECRET_KEY', 'MINIO_REGION']) {
+        const value = this.config.get<string | number | boolean>(key);
+        env[key] = value === undefined || value === null ? undefined : String(value);
+      }
+      const storage = resolveS3Settings(env);
+      if (storage.status !== 'ok') {
+        return { status: 'down', error: storage.status === 'disabled' ? 'not configured' : 'invalid configuration' };
+      }
       const net = await import('net');
-      const host = this.config.get<string>('MINIO_ENDPOINT', 'localhost');
-      const port = this.config.get<number>('MINIO_PORT', 9000);
+      const { host, port } = endpointHostPort(storage.settings.endpoint);
 
       const latencyMs = await new Promise<number>((resolve, reject) => {
         const start = Date.now();
@@ -174,7 +184,7 @@ export class HealthController {
 
       return { status: 'up', latencyMs };
     } catch (error: any) {
-      this.logger.warn(`MinIO health check failed: ${error.message}`);
+      this.logger.warn(`Storage health check failed: ${error.message}`);
       return { status: 'down', error: error.message };
     }
   }

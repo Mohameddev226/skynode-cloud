@@ -4,6 +4,7 @@ import {
   BadRequestException,
   NotFoundException,
   ConflictException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -19,6 +20,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveS3Settings } from '../config/storage.config';
 import {
   isLookupableIdentifier,
   pickProjectByIdentifier,
@@ -49,32 +51,58 @@ export interface StorageStats {
 @Injectable()
 export class StorageService {
   private readonly logger = new Logger(StorageService.name);
-  private readonly s3Client: S3Client;
-  private readonly endpoint: string;
+  private readonly s3Client?: S3Client;
+  /** Origin of the S3 API in use (no credentials), or undefined when storage is off. */
+  readonly endpoint?: string;
 
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
   ) {
-    const endPoint = this.config.get<string>('minio.endPoint', 'localhost');
-    const port = this.config.get<number>('minio.port', 9000);
-    const useSSL = this.config.get<boolean>('minio.useSSL', false);
-    const accessKey = this.config.get<string>('minio.accessKey', 'minioadmin');
-    const secretKey = this.config.get<string>('minio.secretKey', 'minioadmin');
-    const region = this.config.get<string>('minio.region', 'us-east-1');
+    const keys = [
+      'NODE_ENV',
+      'S3_ENDPOINT',
+      'S3_REGION',
+      'S3_ACCESS_KEY_ID',
+      'S3_SECRET_ACCESS_KEY',
+      'S3_FORCE_PATH_STYLE',
+      'MINIO_ENDPOINT',
+      'MINIO_PORT',
+      'MINIO_USE_SSL',
+      'MINIO_ACCESS_KEY',
+      'MINIO_SECRET_KEY',
+      'MINIO_REGION',
+    ] as const;
+    const env: Record<string, string | undefined> = {};
+    for (const key of keys) {
+      const value = this.config.get<string | number | boolean>(key);
+      env[key] = value === undefined || value === null ? undefined : String(value);
+    }
 
-    const protocol = useSSL ? 'https' : 'http';
-    this.endpoint = `${protocol}://${endPoint}:${port}`;
+    const s3 = resolveS3Settings(env);
+    if (s3.status === 'ok') {
+      this.endpoint = s3.settings.endpoint;
+      this.s3Client = new S3Client({
+        endpoint: s3.settings.endpoint,
+        region: s3.settings.region,
+        credentials: {
+          accessKeyId: s3.settings.accessKeyId,
+          secretAccessKey: s3.settings.secretAccessKey,
+        },
+        forcePathStyle: s3.settings.forcePathStyle,
+      });
+      this.logger.log(`Storage: S3-compatible API at ${s3.settings.endpoint} (${s3.settings.source})`);
+    } else if (s3.status === 'invalid') {
+      this.logger.error(`Storage: settings are invalid, file storage is OFF: ${s3.problems.join('; ')}`);
+    } else {
+      this.logger.warn('Storage: S3_ENDPOINT is not set, file storage is OFF (storage requests answer 503)');
+    }
+  }
 
-    this.s3Client = new S3Client({
-      endpoint: this.endpoint,
-      region,
-      credentials: {
-        accessKeyId: accessKey,
-        secretAccessKey: secretKey,
-      },
-      forcePathStyle: true,
-    });
+  /** The S3 client, or 503 when file storage is not configured. */
+  private client(): S3Client {
+    if (!this.s3Client) throw new ServiceUnavailableException('File storage is not configured');
+    return this.s3Client;
   }
 
   private async resolveProjectRef(identifier: string): Promise<string> {
@@ -115,10 +143,11 @@ export class StorageService {
 
   async listBuckets(identifier: string): Promise<StorageBucket[]> {
     const projectRef = await this.resolveProjectRef(identifier);
+    const s3 = this.client();
     const prefix = this.getTenantBucketPrefix(projectRef);
 
     try {
-      const res = await this.s3Client.send(new ListBucketsCommand({}));
+      const res = await s3.send(new ListBucketsCommand({}));
       const buckets = res.Buckets ?? [];
 
       return buckets
@@ -141,10 +170,11 @@ export class StorageService {
     isPublic = false,
   ): Promise<StorageBucket> {
     const projectRef = await this.resolveProjectRef(identifier);
+    const s3 = this.client();
     const tenantBucket = this.getTenantBucketName(projectRef, bucketName);
 
     try {
-      await this.s3Client.send(new CreateBucketCommand({ Bucket: tenantBucket }));
+      await s3.send(new CreateBucketCommand({ Bucket: tenantBucket }));
       return {
         name: tenantBucket,
         originalName: bucketName.toLowerCase(),
@@ -162,17 +192,18 @@ export class StorageService {
 
   async deleteBucket(identifier: string, bucketName: string): Promise<void> {
     const projectRef = await this.resolveProjectRef(identifier);
+    const s3 = this.client();
     const tenantBucket = this.getTenantBucketName(projectRef, bucketName);
 
     try {
       // Check if bucket has objects
-      const objects = await this.s3Client.send(
+      const objects = await s3.send(
         new ListObjectsV2Command({ Bucket: tenantBucket, MaxKeys: 1 }),
       );
       if (objects.KeyCount && objects.KeyCount > 0) {
         throw new BadRequestException('Bucket is not empty. Delete all objects first.');
       }
-      await this.s3Client.send(new DeleteBucketCommand({ Bucket: tenantBucket }));
+      await s3.send(new DeleteBucketCommand({ Bucket: tenantBucket }));
     } catch (err: any) {
       if (err instanceof BadRequestException) throw err;
       throw new NotFoundException(`Bucket "${bucketName}" not found or delete failed`);
@@ -185,10 +216,11 @@ export class StorageService {
     prefix?: string,
   ): Promise<StorageFile[]> {
     const projectRef = await this.resolveProjectRef(identifier);
+    const s3 = this.client();
     const tenantBucket = this.getTenantBucketName(projectRef, bucketName);
 
     try {
-      const res = await this.s3Client.send(
+      const res = await s3.send(
         new ListObjectsV2Command({
           Bucket: tenantBucket,
           Prefix: prefix,
@@ -214,6 +246,7 @@ export class StorageService {
     contentType = 'application/octet-stream',
   ): Promise<{ uploadUrl: string; key: string; bucket: string }> {
     const projectRef = await this.resolveProjectRef(identifier);
+    const s3 = this.client();
     const tenantBucket = this.getTenantBucketName(projectRef, bucketName);
     const key = `${Date.now()}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
@@ -223,7 +256,7 @@ export class StorageService {
       ContentType: contentType,
     });
 
-    const uploadUrl = await getSignedUrl(this.s3Client, command, { expiresIn: 900 });
+    const uploadUrl = await getSignedUrl(s3, command, { expiresIn: 900 });
 
     return {
       uploadUrl,
@@ -238,6 +271,7 @@ export class StorageService {
     key: string,
   ): Promise<{ downloadUrl: string; key: string; expiresIn: number }> {
     const projectRef = await this.resolveProjectRef(identifier);
+    const s3 = this.client();
     const tenantBucket = this.getTenantBucketName(projectRef, bucketName);
 
     const command = new GetObjectCommand({
@@ -246,7 +280,7 @@ export class StorageService {
     });
 
     const expiresIn = 3600;
-    const downloadUrl = await getSignedUrl(this.s3Client, command, { expiresIn });
+    const downloadUrl = await getSignedUrl(s3, command, { expiresIn });
 
     return {
       downloadUrl,
@@ -257,10 +291,11 @@ export class StorageService {
 
   async deleteFile(identifier: string, bucketName: string, key: string): Promise<void> {
     const projectRef = await this.resolveProjectRef(identifier);
+    const s3 = this.client();
     const tenantBucket = this.getTenantBucketName(projectRef, bucketName);
 
     try {
-      await this.s3Client.send(
+      await s3.send(
         new DeleteObjectCommand({
           Bucket: tenantBucket,
           Key: key,

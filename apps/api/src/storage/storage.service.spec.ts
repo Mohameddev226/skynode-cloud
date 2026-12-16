@@ -1,6 +1,6 @@
 import { Test } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { StorageService } from './storage.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -28,8 +28,10 @@ const mockPrisma = {
   },
 };
 
+// Local development without storage variables: the docker-compose MinIO defaults are used.
+const configValues: Record<string, string | undefined> = { NODE_ENV: 'test' };
 const mockConfig = {
-  get: jest.fn((key: string, defaultValue?: any) => defaultValue),
+  get: jest.fn((key: string, defaultValue?: any) => (key in configValues ? configValues[key] : defaultValue)),
 };
 
 describe('StorageService', () => {
@@ -140,6 +142,56 @@ describe('StorageService', () => {
       const result = await service.getDownloadUrl('pref1234567', 'assets', 'images/logo.png');
       expect(result.downloadUrl).toBe('https://mock-s3.local/presigned-url');
       expect(result.key).toBe('images/logo.png');
+    });
+  });
+
+  describe('without storage configuration on a shared deployment', () => {
+    it('answers 503 instead of trying localhost:9000', async () => {
+      const s3Module = jest.requireMock('@aws-sdk/client-s3') as { S3Client: jest.Mock };
+      s3Module.S3Client.mockClear();
+      const prodConfig = { get: jest.fn((key: string, def?: any) => (key === 'NODE_ENV' ? 'production' : def)) };
+      const module = await Test.createTestingModule({
+        providers: [
+          StorageService,
+          { provide: PrismaService, useValue: mockPrisma },
+          { provide: ConfigService, useValue: prodConfig },
+        ],
+      }).compile();
+      const off = module.get<StorageService>(StorageService);
+
+      expect(s3Module.S3Client).not.toHaveBeenCalled();
+      expect(off.endpoint).toBeUndefined();
+      await expect(off.listBuckets('my-app')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(off.createBucket('my-app', 'images')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(off.getUploadUrl('my-app', 'images', 'a.png')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    it('uses S3_* settings (e.g. Cloudflare R2) when configured', async () => {
+      const s3Module = jest.requireMock('@aws-sdk/client-s3') as { S3Client: jest.Mock };
+      s3Module.S3Client.mockClear();
+      const env: Record<string, string> = {
+        NODE_ENV: 'production',
+        S3_ENDPOINT: 'https://acct123.r2.cloudflarestorage.com',
+        S3_ACCESS_KEY_ID: 'r2-key-id',
+        S3_SECRET_ACCESS_KEY: 'r2-secret',
+      };
+      const r2Config = { get: jest.fn((key: string, def?: any) => (key in env ? env[key] : def)) };
+      const module = await Test.createTestingModule({
+        providers: [
+          StorageService,
+          { provide: PrismaService, useValue: mockPrisma },
+          { provide: ConfigService, useValue: r2Config },
+        ],
+      }).compile();
+      const r2 = module.get<StorageService>(StorageService);
+      expect(r2.endpoint).toBe('https://acct123.r2.cloudflarestorage.com');
+      expect(s3Module.S3Client).toHaveBeenCalledWith({
+        endpoint: 'https://acct123.r2.cloudflarestorage.com',
+        region: 'auto',
+        credentials: { accessKeyId: 'r2-key-id', secretAccessKey: 'r2-secret' },
+        forcePathStyle: true,
+      });
     });
   });
 });
