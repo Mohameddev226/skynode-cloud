@@ -3,7 +3,6 @@ import {
   BadRequestException,
   NotFoundException,
   ForbiddenException,
-  ConflictException,
   Logger,
 } from '@nestjs/common';
 import { PoolClient } from 'pg';
@@ -18,6 +17,7 @@ import {
   RelationSelect,
   resolveForeignKeyEdge,
 } from './utils/query-parser.util';
+import { pgErrorToHttpException } from './utils/pg-error.util';
 
 @Injectable()
 export class ApiGatewayService {
@@ -53,27 +53,7 @@ export class ApiGatewayService {
   }
 
   private handlePgError(err: any): never {
-    if (err instanceof ForbiddenException || err instanceof NotFoundException || err instanceof BadRequestException || err instanceof ConflictException) {
-      throw err;
-    }
-
-    const code = err?.code;
-    if (code === '42501') {
-      throw new ForbiddenException(
-        err?.message || 'Permission or row-level security (RLS) policy violation',
-      );
-    }
-    if (code === '23505') {
-      throw new ConflictException(err?.detail || err?.message || 'Unique constraint violation');
-    }
-    if (code === '23503' || code === '23502' || code === '23514' || code === '22P02') {
-      throw new BadRequestException(err?.detail || err?.message || 'Invalid database input');
-    }
-    if (code === '42P01') {
-      throw new NotFoundException(err?.message || 'Target table does not exist');
-    }
-
-    throw err;
+    throw pgErrorToHttpException(err);
   }
 
   private parseFilterOperator(
