@@ -299,6 +299,32 @@ describeWithDatabase('Project isolation against PostgreSQL (Phase 1, C1)', () =>
     });
   });
 
+  describe('statement timeout for API requests', () => {
+    it('applies a transaction-local statement_timeout for every API role and cancels longer statements', async () => {
+      const setting = (c: any) => c.query("SELECT current_setting('statement_timeout') AS t").then((r: any) => r.rows[0].t);
+      for (const apiRole of ['anon', 'authenticated', 'service_role'] as const) {
+        await expect(
+          manager.withTenantTransaction(credsOf(P1), P1.ref, { apiRole, userId: 'u1' }, setting),
+        ).resolves.toBe('15s');
+      }
+      // transaction-local: the pooled connection is back to the server default afterwards
+      await expect(manager.withClient(credsOf(P1), setting)).resolves.toBe('0');
+
+      const previous = process.env.TENANT_STATEMENT_TIMEOUT_MS;
+      process.env.TENANT_STATEMENT_TIMEOUT_MS = '1000';
+      try {
+        const started = Date.now();
+        await expect(
+          manager.withTenantTransaction(credsOf(P1), P1.ref, { apiRole: 'anon' }, (c) => c.query('SELECT pg_sleep(5)')),
+        ).rejects.toMatchObject({ code: '57014' });
+        expect(Date.now() - started).toBeLessThan(4000);
+      } finally {
+        if (previous === undefined) delete process.env.TENANT_STATEMENT_TIMEOUT_MS;
+        else process.env.TENANT_STATEMENT_TIMEOUT_MS = previous;
+      }
+    });
+  });
+
   describe('restricted roles', () => {
     it('refuses anon requests (503) instead of running them as the owner when the anon role cannot be applied', async () => {
       // Remove the project admin's membership in the anon roles (project and cluster-wide, if any).

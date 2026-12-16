@@ -49,6 +49,20 @@ export function projectDatabaseUnavailable(
 /** After a failed connection, further attempts for the same project fail fast for this long. */
 const UNREACHABLE_BACKOFF_MS = 5_000;
 
+/** Default per-statement limit for REST and GraphQL requests on a project database. */
+export const DEFAULT_TENANT_STATEMENT_TIMEOUT_MS = 15_000;
+
+/**
+ * statement_timeout for tenant transactions: TENANT_STATEMENT_TIMEOUT_MS when it is a whole
+ * number between 1000 and 120000, otherwise the 15 s default.
+ */
+export function tenantStatementTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.TENANT_STATEMENT_TIMEOUT_MS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_TENANT_STATEMENT_TIMEOUT_MS;
+  const n = Number(raw);
+  return n >= 1_000 && n <= 120_000 ? n : DEFAULT_TENANT_STATEMENT_TIMEOUT_MS;
+}
+
 /**
  * Connections to project databases.
  *
@@ -343,6 +357,9 @@ export class ProjectConnectionManager implements OnModuleDestroy {
    * transaction-scoped JWT/tenant claims (`set_config(..., true)`) and
    * unprivileged runtime role switching (`SET LOCAL ROLE`).
    *
+   * Every statement in the transaction is limited by `statement_timeout` (transaction-local,
+   * see tenantStatementTimeoutMs), so one API request cannot keep a project connection busy.
+   *
    * For anon and authenticated callers the restricted role is mandatory: if it cannot be
    * applied the transaction is rolled back and the request fails with 503. It never continues
    * with the project's owner role.
@@ -370,13 +387,15 @@ export class ProjectConnectionManager implements OnModuleDestroy {
             set_config('request.jwt.claim.tenant_id', $2, true),
             set_config('request.jwt.claim.role', $3, true),
             set_config('request.jwt.claim.api_role', $4, true),
-            set_config('request.jwt.claims', $5, true)`,
+            set_config('request.jwt.claims', $5, true),
+            set_config('statement_timeout', $6, true)`,
           [
             context.userId ?? '',
             context.tenantId ?? '',
             context.tenantRole ?? context.apiRole,
             context.apiRole,
             claimsPayload,
+            String(tenantStatementTimeoutMs()),
           ],
         );
 

@@ -2,6 +2,7 @@ import {
   Injectable,
   BadRequestException,
   ForbiddenException,
+  MethodNotAllowedException,
 } from '@nestjs/common';
 import { PoolClient } from 'pg';
 import {
@@ -19,13 +20,19 @@ import {
   GraphQLInputFieldConfigMap,
   Kind,
   ValueNode,
-  graphql,
+  ExecutionResult,
+  execute,
+  getOperationAST,
   printSchema,
+  specifiedRules,
+  validate,
+  validateSchema,
 } from 'graphql';
 import { ProjectConnectionManager } from '../database-studio/project-connection.manager';
 import { RealtimeService } from '../realtime/realtime.service';
 import type { ResolvedApiContext } from './guards/tenant-api.guard';
 import { assertSafeSqlIdent, ForeignKeyEdge } from './utils/query-parser.util';
+import { checkDocumentLimits, checkExecutionCost, parseGraphqlSource } from './graphql-limits';
 
 interface TableColumnMeta {
   table_name: string;
@@ -634,28 +641,53 @@ export class GraphqlGatewayService {
       operationName?: string;
       schema?: string;
     },
-  ) {
+    options: { allowMutations?: boolean } = {},
+  ): Promise<ExecutionResult> {
     if (!payload.query || typeof payload.query !== 'string') {
       throw new BadRequestException('GraphQL query string is required');
     }
 
     const safeSchema = this.validateSchemaAccess(payload.schema || 'public', ctx.apiRole);
+
+    // Size, depth and shape limits need no schema: checked before any database work.
+    const parsed = parseGraphqlSource(payload.query);
+    if ('errors' in parsed) return { errors: parsed.errors };
+    const document = parsed.document;
+    const documentErrors = checkDocumentLimits(document);
+    if (documentErrors) return { errors: documentErrors };
+
+    const operation = getOperationAST(document, payload.operationName);
+    if (operation?.operation === 'mutation' && options.allowMutations === false) {
+      throw new MethodNotAllowedException('GraphQL mutations must be sent with POST');
+    }
+
     const realtimeEvents: QueuedRealtimeEvent[] = [];
 
     const result = await this.connectionManager.withTenantTransaction(
       ctx.creds,
       ctx.projectRef,
       ctx,
-      async (client) => {
+      async (client): Promise<ExecutionResult> => {
         const { schema: gqlSchema } = await this.introspectAndBuildSchema(
           client,
           safeSchema,
           ctx.apiRole,
         );
 
-        return graphql({
+        const schemaErrors = validateSchema(gqlSchema);
+        if (schemaErrors.length > 0) return { errors: schemaErrors };
+
+        const validationErrors = validate(gqlSchema, document, specifiedRules);
+        if (validationErrors.length > 0) return { errors: validationErrors };
+
+        if (operation) {
+          const costErrors = checkExecutionCost(gqlSchema, document, operation, payload.variables);
+          if (costErrors) return { errors: costErrors };
+        }
+
+        return execute({
           schema: gqlSchema,
-          source: payload.query,
+          document,
           variableValues: payload.variables,
           operationName: payload.operationName,
           contextValue: {

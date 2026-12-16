@@ -3,9 +3,11 @@ import { ConfigService } from '@nestjs/config';
 import * as net from 'net';
 import { Client } from 'pg';
 import {
+  DEFAULT_TENANT_STATEMENT_TIMEOUT_MS,
   PROJECT_DATABASE_UNAVAILABLE,
   ProjectConnectionManager,
   ProjectDbCredentials,
+  tenantStatementTimeoutMs,
 } from './project-connection.manager';
 
 // Nothing listens on port 1, so connections are refused without touching a real database.
@@ -213,6 +215,22 @@ describe('ProjectConnectionManager', () => {
       expect(client.statements[client.statements.length - 1]).toBe('COMMIT');
     });
 
+    it('limits every statement of the transaction with a transaction-local statement_timeout', async () => {
+      const client = fakeClient(healthyAnswers(['proj_abc_anon'], (sql) => (sql === 'SELECT 1' ? { rows: [{ ok: 1 }] } : undefined)));
+      usePool(manager, client);
+      await manager.withTenantTransaction(project, 'abc', { apiRole: 'anon' }, (c) => c.query('SELECT 1'));
+      const claims = client.query.mock.calls.find((call: unknown[]) => String(call[0]).includes("set_config('statement_timeout', $6, true)"));
+      expect(claims).toBeDefined();
+      expect((claims as unknown[])[1]).toEqual(expect.arrayContaining([String(DEFAULT_TENANT_STATEMENT_TIMEOUT_MS)]));
+      expect(((claims as unknown[])[1] as unknown[])[5]).toBe(String(DEFAULT_TENANT_STATEMENT_TIMEOUT_MS));
+      // set before the role switch and before the request's own statements
+      const order = client.statements;
+      const timeoutAt = order.findIndex((q) => q.includes('statement_timeout'));
+      expect(timeoutAt).toBeGreaterThan(order.indexOf('BEGIN'));
+      expect(timeoutAt).toBeLessThan(order.indexOf('SET LOCAL ROLE "proj_abc_anon"'));
+      expect(timeoutAt).toBeLessThan(order.indexOf('SELECT 1'));
+    });
+
     it('uses the cluster-wide role when the project role does not exist', async () => {
       const client = fakeClient(healthyAnswers(['authenticated']));
       usePool(manager, client);
@@ -273,5 +291,25 @@ describe('ProjectConnectionManager', () => {
       await expect(manager.withClient(project, (c) => c.query('SELECT boom'))).rejects.toMatchObject({ code: '42703' });
       expect(client.release).toHaveBeenLastCalledWith(false);
     });
+  });
+});
+
+describe('tenantStatementTimeoutMs', () => {
+  it.each([
+    [undefined, 15_000],
+    ['', 15_000],
+    ['30000', 30_000],
+    [' 5000 ', 5_000],
+    ['1000', 1_000],
+    ['120000', 120_000],
+    ['999', 15_000],
+    ['120001', 15_000],
+    ['0', 15_000],
+    ['-5000', 15_000],
+    ['10s', 15_000],
+    ['1e4', 15_000],
+  ])('TENANT_STATEMENT_TIMEOUT_MS=%p gives %p ms', (value, expected) => {
+    const env: NodeJS.ProcessEnv = value === undefined ? {} : { TENANT_STATEMENT_TIMEOUT_MS: value };
+    expect(tenantStatementTimeoutMs(env)).toBe(expected);
   });
 });

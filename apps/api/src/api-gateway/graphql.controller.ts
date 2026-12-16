@@ -59,7 +59,7 @@ export class GraphqlGatewayController {
   }
 
   @Get()
-  @ApiOperation({ summary: 'Execute GraphQL query via GET with query parameters' })
+  @ApiOperation({ summary: 'Execute GraphQL query via GET with query parameters (queries only; mutations need POST)' })
   @ApiHeader({ name: 'apikey', required: false })
   @ApiHeader({ name: 'X-Tenant-ID', required: false })
   async executeGet(
@@ -81,12 +81,17 @@ export class GraphqlGatewayController {
       }
     }
 
-    const result = await this.graphqlService.executeGraphQL(this.getApiContext(req), {
-      query,
-      variables,
-      operationName,
-      schema,
-    });
+    // GET is for queries only (GraphQL over HTTP): mutations are refused with 405.
+    const result = await this.graphqlService.executeGraphQL(
+      this.getApiContext(req),
+      {
+        query,
+        variables,
+        operationName,
+        schema,
+      },
+      { allowMutations: false },
+    );
 
     return res.status(HttpStatus.OK).json(result);
   }
