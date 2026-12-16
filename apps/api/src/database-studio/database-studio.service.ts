@@ -328,6 +328,10 @@ export class DatabaseStudioService {
 
   /**
    * Execute raw SQL with strict statement timeout.
+   *
+   * @deprecated The SQL editor endpoint now uses SqlEditorService, which runs on an
+   * isolated connection with no fallback to the platform database. This method goes
+   * through the pooled path (which can fall back) and is no longer called by the API.
    */
   async executeQuery(
     credentials: ProjectDbCredentials,

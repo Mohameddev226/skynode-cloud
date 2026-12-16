@@ -5,7 +5,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Pool, PoolClient } from 'pg';
+import { Client, Pool, PoolClient } from 'pg';
 
 export interface ProjectDbCredentials {
   host: string;
@@ -14,6 +14,19 @@ export interface ProjectDbCredentials {
   user: string;
   password: string;
   forceFallback?: boolean;
+}
+
+/** A dedicated connection to one project's database, opened by openIsolatedClient. */
+export interface IsolatedProjectClient {
+  client: Client;
+  /** Backend process id, for pg_cancel_backend / pg_terminate_backend. */
+  backendPid: number;
+  /** Role the session authenticated as (session_user). */
+  sessionUser: string;
+  /** Ends the connection; never throws. */
+  close(): Promise<void>;
+  /** Destroys the socket immediately (last resort when the server does not respond). */
+  destroy(): void;
 }
 
 export interface TenantExecutionContext {
@@ -86,6 +99,132 @@ export class ProjectConnectionManager implements OnModuleDestroy {
     return { host: effectiveHost, port: effectivePort };
   }
 
+  private shouldUseSsl(effectiveHost: string): boolean {
+    const dbUrl = this.config.get<string>('DATABASE_URL') ?? '';
+    return (
+      effectiveHost.includes('render.com') ||
+      dbUrl.includes('sslmode=require') ||
+      (effectiveHost.includes('.') && dbUrl.includes('render.com'))
+    );
+  }
+
+  /**
+   * True when the credentials name the platform's own database or role (from
+   * DATABASE_URL / PROVISIONER_DATABASE_URL). Untrusted SQL must never run there.
+   */
+  private isPlatformTarget(credentials: ProjectDbCredentials): boolean {
+    for (const key of ['DATABASE_URL', 'PROVISIONER_DATABASE_URL']) {
+      const url = this.config.get<string>(key);
+      if (!url) continue;
+      try {
+        const parsed = new URL(url);
+        const platformDb = decodeURIComponent(parsed.pathname.replace(/^\//, ''));
+        const platformUser = decodeURIComponent(parsed.username);
+        if (platformDb && platformDb === credentials.database) return true;
+        if (platformUser && platformUser === credentials.user) return true;
+      } catch {
+        // Unparseable URL: nothing to compare against.
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Opens a dedicated, unpooled connection to the project's own database, for running
+   * untrusted SQL (the SQL editor).
+   *
+   * Unlike withClient/acquireClient this NEVER falls back to the platform database. It
+   * throws 503 when the project's credentials cannot be used, when they point at the
+   * platform database or role, when the connection fails, or when the session is not
+   * the expected database and role, or is a superuser / CREATEROLE role. The caller
+   * owns the connection and must call close().
+   */
+  async openIsolatedClient(
+    credentials: ProjectDbCredentials,
+    options: { applicationName?: string; connectTimeoutMs?: number } = {},
+  ): Promise<IsolatedProjectClient> {
+    const refuse = (reason: string) => {
+      this.logger.warn(`Refused isolated connection to ${credentials.database}: ${reason}`);
+      return new ServiceUnavailableException(
+        "The project's database is not available for SQL queries right now. No query was run.",
+      );
+    };
+
+    if (credentials.forceFallback || !credentials.password) {
+      throw refuse('the stored project credentials cannot be used');
+    }
+    if (this.isPlatformTarget(credentials)) {
+      throw refuse('the credentials point at the platform database or role');
+    }
+    // Provisioned projects use skynode_proj_<ref> with role proj_<ref>_admin. A role can
+    // usually CONNECT to other databases (PostgreSQL grants CONNECT to PUBLIC by default),
+    // so a mismatched pair must not be trusted.
+    const dbRef = /^skynode_proj_([a-z0-9_]+)$/i.exec(credentials.database)?.[1];
+    const roleRef = /^proj_([a-z0-9_]+)_admin$/i.exec(credentials.user)?.[1];
+    if (dbRef && roleRef && dbRef !== roleRef) {
+      throw refuse('the database and role belong to different projects');
+    }
+
+    const { host, port } = this.resolveEffectiveEndpoint(credentials);
+    const client = new Client({
+      host,
+      port,
+      database: credentials.database,
+      user: credentials.user,
+      password: credentials.password,
+      ssl: this.shouldUseSsl(host) ? { rejectUnauthorized: false } : undefined,
+      connectionTimeoutMillis: options.connectTimeoutMs ?? 5000,
+      application_name: options.applicationName ?? 'skynode-sql-editor',
+    });
+    // Without a listener, a socket error after connect would crash the process.
+    client.on('error', (err) => {
+      this.logger.debug(`Isolated connection to ${credentials.database} closed: ${err.message}`);
+    });
+
+    const destroy = () => {
+      const stream = (client as unknown as { connection?: { stream?: { destroy(): void } } }).connection
+        ?.stream;
+      stream?.destroy();
+    };
+    const close = async () => {
+      let timer: NodeJS.Timeout | undefined;
+      const timedOut = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), 2000);
+      });
+      const outcome = await Promise.race([client.end().then(() => 'ended' as const, () => 'ended' as const), timedOut]);
+      clearTimeout(timer);
+      if (outcome === 'timeout') destroy();
+    };
+
+    try {
+      await client.connect();
+    } catch (err: any) {
+      await close();
+      throw refuse(`connection failed (${err?.code ?? err?.message ?? 'unknown error'})`);
+    }
+
+    try {
+      const { rows } = await client.query(
+        `SELECT current_database() AS db, session_user AS usr, pg_backend_pid() AS pid,
+                r.rolsuper AS is_super, r.rolcreaterole AS can_create_roles
+           FROM pg_catalog.pg_roles r
+          WHERE r.rolname = session_user`,
+      );
+      const row = rows[0];
+      if (!row || row.db !== credentials.database || row.usr !== credentials.user) {
+        throw refuse('the session is not the expected project database and role');
+      }
+      if (row.is_super || row.can_create_roles) {
+        throw refuse('the project role is a superuser or can create roles');
+      }
+      return { client, backendPid: Number(row.pid), sessionUser: String(row.usr), close, destroy };
+    } catch (err: any) {
+      await close();
+      if (err instanceof ServiceUnavailableException) throw err;
+      throw refuse(`identity check failed (${err?.code ?? err?.message ?? 'unknown error'})`);
+    }
+  }
+
   private getPoolKey(credentials: ProjectDbCredentials): string {
     const { host, port } = this.resolveEffectiveEndpoint(credentials);
     return `${host}:${port}/${credentials.database}/${credentials.user}`;
@@ -101,11 +240,7 @@ export class ProjectConnectionManager implements OnModuleDestroy {
 
     let pool = this.pools.get(key);
     if (!pool) {
-      const dbUrl = this.config.get<string>('DATABASE_URL') ?? '';
-      const isSsl =
-        effectiveHost.includes('render.com') ||
-        dbUrl.includes('sslmode=require') ||
-        (effectiveHost.includes('.') && dbUrl.includes('render.com'));
+      const isSsl = this.shouldUseSsl(effectiveHost);
 
       pool = new Pool({
         host: effectiveHost,

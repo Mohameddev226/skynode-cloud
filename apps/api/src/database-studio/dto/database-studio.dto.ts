@@ -11,6 +11,7 @@ import {
   IsIn,
   Matches,
   ArrayMinSize,
+  MaxLength,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -62,11 +63,29 @@ export class CreateTableDto {
   columns: ColumnDefinitionDto[];
 }
 
+export const SQL_EDITOR_MAX_SQL_LENGTH = 100_000;
+
 export class SqlQueryDto {
-  @ApiProperty({ example: 'SELECT * FROM users LIMIT 10;' })
+  @ApiProperty({
+    example: 'SELECT * FROM users LIMIT 10;',
+    maxLength: SQL_EDITOR_MAX_SQL_LENGTH,
+    description: 'One or more SQL statements separated by semicolons.',
+  })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(SQL_EDITOR_MAX_SQL_LENGTH)
   sql: string;
+
+  @ApiPropertyOptional({
+    enum: ['owner', 'anon', 'authenticated'],
+    default: 'owner',
+    description:
+      "Role to run as. 'owner' is the project's database role, which bypasses RLS on tables it owns. " +
+      "'anon' and 'authenticated' switch to the project's API roles so RLS policies apply (for testing policies).",
+  })
+  @IsOptional()
+  @IsIn(['owner', 'anon', 'authenticated'])
+  role?: 'owner' | 'anon' | 'authenticated';
 }
 
 export class TableQueryPaginationDto {

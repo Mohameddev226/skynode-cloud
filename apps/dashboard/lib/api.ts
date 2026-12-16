@@ -3,7 +3,8 @@ const BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? '';
 interface ApiResponse<T = unknown> {
   success: boolean;
   data?: T;
-  error?: { message: string; code?: string };
+  /** `status` is the HTTP status (absent for network errors); `details` is the API's error details. */
+  error?: { message: string; code?: string; status?: number; details?: unknown };
 }
 
 async function request<T>(
@@ -33,6 +34,8 @@ async function request<T>(
         error: {
           message: json?.message ?? json?.error?.message ?? `HTTP ${res.status}`,
           code: json?.error?.code,
+          status: res.status,
+          details: json?.details,
         },
       };
     }

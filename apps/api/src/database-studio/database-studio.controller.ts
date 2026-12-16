@@ -30,6 +30,8 @@ import {
 } from './dto/database-studio.dto';
 import { AuthGuard } from '../common/guards/auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { SqlEditorService } from './sql-editor/sql-editor.service';
+import { SqlEditorTarget } from './sql-editor/sql-editor.types';
 
 @ApiTags('Database Studio')
 @Controller('projects/:identifier/database')
@@ -40,7 +42,21 @@ export class DatabaseStudioController {
     private readonly studioService: DatabaseStudioService,
     private readonly advancedService: DatabaseAdvancedService,
     private readonly projectsService: ProjectsService,
+    private readonly sqlEditor: SqlEditorService,
   ) {}
+
+  /**
+   * Resolves the caller's own project (getDatabaseConfig is scoped to the owner) and the
+   * project ref used for its anon/authenticated role names.
+   */
+  private async getSqlEditorTarget(identifier: string, userId: string): Promise<SqlEditorTarget> {
+    const credentials = await this.getCredentials(identifier, userId);
+    const projectRef =
+      /^proj_([a-z0-9_]+)_admin$/i.exec(credentials.user)?.[1] ??
+      /^skynode_proj_([a-z0-9_]+)$/i.exec(credentials.database)?.[1] ??
+      null;
+    return { credentials, projectRef };
+  }
 
   /**
    * Helper to resolve project credentials for current user.
@@ -170,15 +186,39 @@ export class DatabaseStudioController {
 
   @Post('query')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Execute raw SQL query against project database (SQL Editor)' })
+  @ApiOperation({
+    summary: 'Execute raw SQL query against project database (SQL Editor)',
+    description:
+      "Runs one or more statements on the project's own database over a dedicated connection " +
+      '(never the platform database). Returns one result per statement plus the legacy ' +
+      'columns/rows/rowCount/executionTimeMs fields. SQL errors return 400 with details ' +
+      '(SQLSTATE, line, column, statement); 503 when the project database is unavailable; ' +
+      '429 when too many queries are already running for the project.',
+  })
+  @ApiResponse({ status: 200, description: 'Script ran; one result per statement.' })
+  @ApiResponse({ status: 400, description: 'SQL error, timeout, or invalid input.' })
+  @ApiResponse({ status: 429, description: 'Too many concurrent queries for this project.' })
+  @ApiResponse({ status: 503, description: 'Project database unavailable; nothing was run.' })
   async executeQuery(
     @CurrentUser('userId') userId: string,
     @Param('identifier') identifier: string,
     @Body() dto: SqlQueryDto,
   ) {
-    const creds = await this.getCredentials(identifier, userId);
-    const result = await this.studioService.executeQuery(creds, dto.sql);
+    const target = await this.getSqlEditorTarget(identifier, userId);
+    const result = await this.sqlEditor.execute(target, dto.sql, dto.role ?? 'owner');
     return { data: result };
+  }
+
+  @Get('sql/metadata')
+  @ApiOperation({ summary: 'List schemas, tables, views and columns for SQL editor autocomplete' })
+  @ApiResponse({ status: 503, description: 'Project database unavailable.' })
+  async getSqlMetadata(
+    @CurrentUser('userId') userId: string,
+    @Param('identifier') identifier: string,
+  ) {
+    const target = await this.getSqlEditorTarget(identifier, userId);
+    const metadata = await this.sqlEditor.getMetadata(target);
+    return { data: metadata };
   }
 
   @Post('tables/:tableName/columns')

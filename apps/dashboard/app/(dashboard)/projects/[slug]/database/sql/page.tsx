@@ -10,35 +10,43 @@ import {
   Trash2,
   ChevronDown,
   ChevronRight,
-  Database,
-  Table2,
-  Clock,
-  Copy,
   Check,
   Search,
   Sparkles,
-  BarChart3,
-  ListFilter,
-  CheckCircle2,
-  AlertCircle,
-  ExternalLink,
   Star,
-  MoreVertical,
-  MoreHorizontal,
   X,
-  FileCode,
-  Share2,
-  History,
   Edit2,
-  PanelLeftClose,
   PanelLeft,
+  ShieldAlert,
+  ShieldCheck,
+  CircleAlert,
+  CircleCheck,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Badge } from '@/components/ui/badge';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
 import api from '@/lib/api';
 import { useTheme } from '@/providers/theme-provider';
+import { ResultsPanel, type RunStatus } from '@/components/sql-editor/results-panel';
+import { registerSqlCompletion, setCompletionMetadata } from '@/components/sql-editor/sql-completion';
+import {
+  errorLocation,
+  isSqlErrorDetails,
+  normaliseResults,
+  type SqlExecutionResult,
+  type SqlMetadata,
+  type SqlRoleMode,
+  type SqlRunError,
+} from '@/components/sql-editor/types';
 
 // Monaco editor — client-side dynamic load with hydration-safe fallback
 const MonacoEditor = dynamic(() => import('@monaco-editor/react'), {
@@ -49,19 +57,6 @@ const MonacoEditor = dynamic(() => import('@monaco-editor/react'), {
     </div>
   ),
 });
-
-interface QueryResult {
-  columns: string[];
-  rows: Record<string, unknown>[];
-  rowCount: number;
-  executionTimeMs: number;
-}
-
-interface QueryError {
-  message: string;
-  hint?: string;
-  position?: string;
-}
 
 interface SavedQuery {
   id: string;
@@ -79,7 +74,36 @@ interface HistoryItem {
   executedAt: number;
   rowCount: number;
   durationMs: number;
+  // Added with the multi-statement editor; older stored items do not have them.
+  status?: 'success' | 'error';
+  error?: string;
+  statementCount?: number;
+  role?: SqlRoleMode;
 }
+
+/** Must match the API's SQL_EDITOR_MAX_SQL_LENGTH. */
+const MAX_SQL_LENGTH = 100_000;
+const HISTORY_LIMIT = 50;
+const MARKER_OWNER = 'skynode-sql';
+const DDL_COMMAND = /^(CREATE|ALTER|DROP|COMMENT|GRANT|REVOKE|RENAME|IMPORT)/;
+
+const ROLE_OPTIONS: Array<{ value: SqlRoleMode; label: string; description: string }> = [
+  {
+    value: 'owner',
+    label: 'owner',
+    description: "The project's database owner role. Bypasses RLS on the tables it owns.",
+  },
+  {
+    value: 'anon',
+    label: 'anon',
+    description: 'Like a request made with the anon key. RLS policies apply.',
+  },
+  {
+    value: 'authenticated',
+    label: 'authenticated',
+    description: 'Like a signed-in request with no specific user. RLS policies apply.',
+  },
+];
 
 const TEMPLATES: { id: string; name: string; sql: string }[] = [
   {
@@ -104,41 +128,14 @@ const TEMPLATES: { id: string; name: string; sql: string }[] = [
   },
 ];
 
-const DEFAULT_SQL = `-- DUGSIHUB UNIFIED DATABASE SETUP
-CREATE TABLE IF NOT EXISTS public.schools (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  slug TEXT,
-  logo TEXT,
-  city TEXT DEFAULT 'Mogadishu',
-  country TEXT DEFAULT 'Somalia',
-  curriculum TEXT DEFAULT 'Somali National Curriculum',
-  principal_name TEXT DEFAULT 'Principal',
-  email TEXT,
-  phone TEXT,
-  address TEXT,
-  academic_year TEXT DEFAULT '2025/2026',
-  current_term TEXT DEFAULT 'Term 2',
-  student_count INT DEFAULT 0,
-  teacher_count INT DEFAULT 0,
-  subscription_plan TEXT DEFAULT 'professional',
-  subscription_status TEXT DEFAULT 'active',
-  created_at TIMESTAMPTZ DEFAULT NOW()
-);
+const DEFAULT_SQL = `-- Welcome to the SQL editor
+-- Run with Ctrl+Enter (Cmd+Enter on Mac). Select text to run only that part.
+-- Separate statements with semicolons: each statement gets its own result.
 
-CREATE TABLE IF NOT EXISTS public.classes (
-  id TEXT PRIMARY KEY,
-  school_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  section TEXT DEFAULT 'A',
-  room_number TEXT DEFAULT '101',
-  capacity INT DEFAULT 40,
-  enrolled_count INT DEFAULT 0,
-  class_teacher_id TEXT,
-  class_teacher_name TEXT,
-  academic_year TEXT DEFAULT '2025/2026',
-  created_at TIMESTAMPTZ DEFAULT NOW()
-);
+SELECT table_schema, table_name
+FROM information_schema.tables
+WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+ORDER BY table_schema, table_name;
 `;
 
 const INITIAL_QUERIES: SavedQuery[] = [
@@ -151,58 +148,53 @@ const INITIAL_QUERIES: SavedQuery[] = [
     createdAt: 1700000000000,
     updatedAt: 1700000000000,
   },
-  {
-    id: 'q-2',
-    name: 'Untitled query',
-    sql: '-- Query 2\nSELECT * FROM public.schools LIMIT 10;',
-    folder: 'private',
-    isFavorite: false,
-    createdAt: 1700000000000,
-    updatedAt: 1700000000000,
-  },
-  {
-    id: 'q-3',
-    name: 'Untitled query',
-    sql: '-- Query 3\nSELECT * FROM public.students LIMIT 10;',
-    folder: 'private',
-    isFavorite: false,
-    createdAt: 1700000000000,
-    updatedAt: 1700000000000,
-  },
 ];
+
+function firstLine(sql: string): string {
+  return sql.replace(/^\s*--\s*/, '').split('\n')[0]?.trim().slice(0, 40) || 'query';
+}
 
 export default function SqlEditorPage() {
   const params = useParams();
   const slug = params.slug as string;
   const storageKey = `skynode_sql_queries_${slug}`;
+  const historyStorageKey = `skynode_query_history_${slug}`;
+  const splitStorageKey = 'skynode_sql_editor_split';
   const { resolvedTheme } = useTheme();
 
   // Initial Queries — initialized with constant to ensure identical SSR and client hydration
   const [queries, setQueries] = React.useState<SavedQuery[]>(INITIAL_QUERIES);
-
-  // Open tabs list (query IDs)
-  const [openTabIds, setOpenTabIds] = React.useState<string[]>(['q-1', 'q-2']);
+  const [openTabIds, setOpenTabIds] = React.useState<string[]>(['q-1']);
   const [activeQueryId, setActiveQueryId] = React.useState<string>('q-1');
 
-  // Load stored queries from localStorage safely after client hydration
+  const activeQuery = queries.find((q) => q.id === activeQueryId) ?? queries[0]!;
+  const [sqlCode, setSqlCode] = React.useState(activeQuery?.sql ?? DEFAULT_SQL);
+  // Unsaved edits per tab, so switching tabs never discards work.
+  const draftsRef = React.useRef<Record<string, string>>({});
+
+  // Load stored queries from localStorage safely after client hydration.
+  // The editor text is set here too: the stored active query can have the same id as the
+  // initial one, in which case the tab-switch effect below does not run.
   React.useEffect(() => {
     try {
       const stored = localStorage.getItem(storageKey);
       if (stored) {
         const parsed = JSON.parse(stored);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          setQueries(parsed);
-          if (!parsed.some((q: SavedQuery) => q.id === activeQueryId)) {
-            setActiveQueryId(parsed[0].id);
-          }
+          const stored_ = parsed as SavedQuery[];
+          const nextActive = stored_.find((q) => q.id === activeQueryId) ?? stored_[0]!;
+          setQueries(stored_);
+          setActiveQueryId(nextActive.id);
+          setOpenTabIds((prev) => {
+            const valid = prev.filter((id) => stored_.some((q) => q.id === id));
+            return valid.length > 0 ? valid : [nextActive.id];
+          });
+          setSqlCode(draftsRef.current[nextActive.id] ?? nextActive.sql);
         }
       }
     } catch {}
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey]);
-
-  // Active query code & dirty tracking
-  const activeQuery = queries.find((q) => q.id === activeQueryId) ?? queries[0]!;
-  const [sqlCode, setSqlCode] = React.useState(activeQuery?.sql ?? DEFAULT_SQL);
   const [dirtyQueries, setDirtyQueries] = React.useState<Record<string, boolean>>({});
   const [savedFeedback, setSavedFeedback] = React.useState(false);
 
@@ -210,26 +202,34 @@ export default function SqlEditorPage() {
   const [collapsedGroups, setCollapsedGroups] = React.useState<Record<string, boolean>>({
     shared: true,
     favorites: true,
-    private: false, // private is open by default
+    private: false,
     logs: true,
   });
 
   // UI state
   const [searchFilter, setSearchFilter] = React.useState('');
   const [showLeftSidebar, setShowLeftSidebar] = React.useState(true);
+  const [isNarrow, setIsNarrow] = React.useState(false);
   const [editingTitleId, setEditingTitleId] = React.useState<string | null>(null);
   const [editingTitleText, setEditingTitleText] = React.useState('');
   const [selectedText, setSelectedText] = React.useState('');
+  const [role, setRole] = React.useState<SqlRoleMode>('owner');
 
-  // Results & Execution state
-  const [activeTab, setActiveTab] = React.useState<'results' | 'chart'>('results');
-  const [result, setResult] = React.useState<QueryResult | null>(null);
-  const [queryError, setQueryError] = React.useState<QueryError | null>(null);
-  const [status, setStatus] = React.useState<'idle' | 'running' | 'success' | 'error'>('idle');
-  const [copiedCsv, setCopiedCsv] = React.useState(false);
+  // Results & execution state
+  const [result, setResult] = React.useState<SqlExecutionResult | null>(null);
+  const [runError, setRunError] = React.useState<SqlRunError | null>(null);
+  const [status, setStatus] = React.useState<RunStatus>('idle');
+  const [runningSince, setRunningSince] = React.useState<number | null>(null);
 
-  // Execution history state
-  const historyStorageKey = `skynode_query_history_${slug}`;
+  // Editor/results split (percentage of height for the editor)
+  const [editorPct, setEditorPct] = React.useState(55);
+  const splitContainerRef = React.useRef<HTMLDivElement>(null);
+
+  // Monaco instances (monaco-editor types are not installed; Monaco loads from a CDN)
+  const editorRef = React.useRef<any>(null);
+  const monacoRef = React.useRef<any>(null);
+
+  // Execution history
   const [queryHistory, setQueryHistory] = React.useState<HistoryItem[]>([]);
 
   React.useEffect(() => {
@@ -237,29 +237,72 @@ export default function SqlEditorPage() {
       const stored = localStorage.getItem(historyStorageKey);
       if (stored) {
         const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed)) {
-          setQueryHistory(parsed);
-        }
+        if (Array.isArray(parsed)) setQueryHistory(parsed);
       }
     } catch {}
   }, [historyStorageKey]);
 
-  function saveHistoryItem(sql: string, rowCount: number, durationMs: number) {
+  // Narrow layouts: the sidebar starts hidden and opens as an overlay. Measured on the page
+  // itself, not the viewport, because the dashboard's own sidebar takes part of the width.
+  const rootRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    let wasNarrow: boolean | null = null;
+    const apply = () => {
+      const narrow = el.clientWidth < 768;
+      if (narrow === wasNarrow) return;
+      wasNarrow = narrow;
+      setIsNarrow(narrow);
+      if (narrow) setShowLeftSidebar(false);
+    };
+    apply();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(apply);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  React.useEffect(() => {
     try {
-      const item: HistoryItem = {
-        id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        sql,
-        executedAt: Date.now(),
-        rowCount,
-        durationMs,
-      };
-      setQueryHistory((prev) => {
-        const next = [item, ...prev].slice(0, 50);
-        try {
-          localStorage.setItem(historyStorageKey, JSON.stringify(next));
-        } catch {}
-        return next;
-      });
+      const stored = Number(localStorage.getItem(splitStorageKey));
+      if (stored >= 20 && stored <= 85) setEditorPct(stored);
+    } catch {}
+  }, []);
+
+  // Autocomplete metadata (tables, columns) for this project
+  const loadMetadata = React.useCallback(async () => {
+    const res = await api.get<SqlMetadata>(`/api/v1/projects/${slug}/database/sql/metadata`);
+    if (res.success && res.data && Array.isArray(res.data.relations)) {
+      setCompletionMetadata(res.data);
+    }
+  }, [slug]);
+
+  React.useEffect(() => {
+    void loadMetadata();
+    return () => setCompletionMetadata(null);
+  }, [loadMetadata]);
+
+  function saveHistoryItem(item: Omit<HistoryItem, 'id' | 'executedAt'>) {
+    const entry: HistoryItem = {
+      id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      executedAt: Date.now(),
+      ...item,
+    };
+    setQueryHistory((prev) => {
+      const next = [entry, ...prev].slice(0, HISTORY_LIMIT);
+      try {
+        localStorage.setItem(historyStorageKey, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }
+
+  function clearHistory() {
+    if (!window.confirm('Clear the query history for this project? Saved queries are not affected.')) return;
+    setQueryHistory([]);
+    try {
+      localStorage.removeItem(historyStorageKey);
     } catch {}
   }
 
@@ -272,122 +315,127 @@ export default function SqlEditorPage() {
         console.error('Failed to save queries to localStorage', err);
       }
     },
-    [storageKey]
+    [storageKey],
   );
 
-  // When switching active tab, update editor code
+  function clearMarkers() {
+    const model = editorRef.current?.getModel?.();
+    if (model && monacoRef.current) monacoRef.current.editor.setModelMarkers(model, MARKER_OWNER, []);
+  }
+
+  // When switching tabs, load that tab's draft (or saved SQL) and reset results.
+  // Only on a real switch: on mount this would overwrite the SQL restored from storage
+  // with the initial query's (also under StrictMode's second effect run).
+  const syncedTabIdRef = React.useRef(activeQueryId);
   React.useEffect(() => {
+    if (syncedTabIdRef.current === activeQueryId) return;
+    syncedTabIdRef.current = activeQueryId;
     if (activeQuery) {
-      setSqlCode(activeQuery.sql);
+      setSqlCode(draftsRef.current[activeQuery.id] ?? activeQuery.sql);
       setResult(null);
-      setQueryError(null);
+      setRunError(null);
       setStatus('idle');
+      clearMarkers();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeQueryId]);
 
-  // Handle Code changes in Monaco
+  // Handle code changes in Monaco
   function handleCodeChange(newCode: string | undefined) {
     const val = newCode ?? '';
     setSqlCode(val);
-    if (activeQuery && val !== activeQuery.sql) {
-      setDirtyQueries((prev) => ({ ...prev, [activeQueryId]: true }));
-    } else {
-      setDirtyQueries((prev) => ({ ...prev, [activeQueryId]: false }));
-    }
+    clearMarkers();
+    const dirty = !!activeQuery && val !== activeQuery.sql;
+    if (dirty) draftsRef.current[activeQueryId] = val;
+    else delete draftsRef.current[activeQueryId];
+    setDirtyQueries((prev) => ({ ...prev, [activeQueryId]: dirty }));
   }
 
-  // Create new untitled query
-  function handleCreateNewQuery() {
-    const newId = `q-${Date.now()}`;
+  function openNewQuery(name: string, sql: string, idPrefix = 'q') {
+    const newId = `${idPrefix}-${Date.now()}`;
     const newQuery: SavedQuery = {
       id: newId,
-      name: 'Untitled query',
-      sql: `-- Untitled query\nSELECT 1;\n`,
+      name,
+      sql,
       folder: 'private',
       isFavorite: false,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-
     const updated = [newQuery, ...queries];
     setQueries(updated);
     saveQueriesToStorage(updated);
     setOpenTabIds((prev) => [...prev, newId]);
     setActiveQueryId(newId);
+    if (isNarrow) setShowLeftSidebar(false);
   }
 
-  // Select query to open in tab
+  function handleCreateNewQuery() {
+    openNewQuery('Untitled query', `-- Untitled query\nSELECT 1;\n`);
+  }
+
   function handleOpenQuery(id: string) {
-    if (!openTabIds.includes(id)) {
-      setOpenTabIds((prev) => [...prev, id]);
-    }
+    if (!openTabIds.includes(id)) setOpenTabIds((prev) => [...prev, id]);
     setActiveQueryId(id);
+    if (isNarrow) setShowLeftSidebar(false);
   }
 
-  // Close tab
   function handleCloseTab(id: string, e: React.MouseEvent) {
     e.stopPropagation();
+    if (dirtyQueries[id] && !window.confirm('This tab has unsaved changes. Close it anyway? (The saved version is kept.)')) {
+      return;
+    }
+    delete draftsRef.current[id];
+    setDirtyQueries((prev) => ({ ...prev, [id]: false }));
     const remaining = openTabIds.filter((tId) => tId !== id);
     setOpenTabIds(remaining);
-    if (activeQueryId === id) {
-      if (remaining.length > 0) {
-        setActiveQueryId(remaining[remaining.length - 1]!);
-      }
+    if (activeQueryId === id && remaining.length > 0) {
+      setActiveQueryId(remaining[remaining.length - 1]!);
     }
   }
 
-  // Save current query
+  // Save current query (auto-titles "Untitled query" from a leading comment)
   function handleSaveQuery() {
     if (!activeQuery) return;
-
-    // Smart auto-title extraction if untitled and starts with comment
     let newName = activeQuery.name;
     if (activeQuery.name === 'Untitled query') {
       const match = sqlCode.trim().match(/^--\s*([^\n\r]+)/);
-      if (match && match[1]?.trim()) {
-        newName = match[1].trim();
-      }
+      if (match && match[1]?.trim()) newName = match[1].trim();
     }
-
     const updated = queries.map((q) =>
-      q.id === activeQueryId
-        ? { ...q, sql: sqlCode, name: newName, updatedAt: Date.now() }
-        : q
+      q.id === activeQueryId ? { ...q, sql: sqlCode, name: newName, updatedAt: Date.now() } : q,
     );
-
     setQueries(updated);
     saveQueriesToStorage(updated);
+    delete draftsRef.current[activeQueryId];
     setDirtyQueries((prev) => ({ ...prev, [activeQueryId]: false }));
-
-    // Show saved feedback indicator
     setSavedFeedback(true);
     setTimeout(() => setSavedFeedback(false), 2000);
   }
 
-  // Delete query
   function handleDeleteQuery(id: string, e: React.MouseEvent) {
     e.stopPropagation();
     if (queries.length <= 1) return;
+    const target = queries.find((q) => q.id === id);
+    if (!window.confirm(`Delete "${target?.name ?? 'this query'}"? This cannot be undone.`)) return;
     const remaining = queries.filter((q) => q.id !== id);
     setQueries(remaining);
     saveQueriesToStorage(remaining);
-    setOpenTabIds((prev) => prev.filter((tId) => tId !== id));
-    if (activeQueryId === id) {
-      setActiveQueryId(remaining[0]!.id);
-    }
+    delete draftsRef.current[id];
+    setOpenTabIds((prev) => {
+      const next = prev.filter((tId) => tId !== id);
+      return next.length > 0 ? next : [remaining[0]!.id];
+    });
+    if (activeQueryId === id) setActiveQueryId(remaining[0]!.id);
   }
 
-  // Toggle favorite
   function handleToggleFavorite(id: string, e: React.MouseEvent) {
     e.stopPropagation();
-    const updated = queries.map((q) =>
-      q.id === id ? { ...q, isFavorite: !q.isFavorite } : q
-    );
+    const updated = queries.map((q) => (q.id === id ? { ...q, isFavorite: !q.isFavorite } : q));
     setQueries(updated);
     saveQueriesToStorage(updated);
   }
 
-  // Rename query
   function handleStartRename(q: SavedQuery, e: React.MouseEvent) {
     e.stopPropagation();
     setEditingTitleId(q.id);
@@ -398,46 +446,154 @@ export default function SqlEditorPage() {
     if (!editingTitleId) return;
     const trimmed = editingTitleText.trim() || 'Untitled query';
     const updated = queries.map((q) =>
-      q.id === editingTitleId ? { ...q, name: trimmed, updatedAt: Date.now() } : q
+      q.id === editingTitleId ? { ...q, name: trimmed, updatedAt: Date.now() } : q,
     );
     setQueries(updated);
     saveQueriesToStorage(updated);
     setEditingTitleId(null);
   }
 
-  // Run SQL Query against backend
-  async function runQuery() {
-    // If text is selected in editor, run only the selected SQL; otherwise run full code
-    const sqlToExecute = selectedText.trim() || sqlCode.trim();
-    if (!sqlToExecute) return;
-
-    setStatus('running');
-    setResult(null);
-    setQueryError(null);
-
-    const res = await api.post<QueryResult>(`/api/v1/projects/${slug}/database/query`, {
-      sql: sqlToExecute,
-    });
-
-    if (!res.success) {
-      setQueryError({ message: res.error?.message ?? 'Query execution failed' });
-      setStatus('error');
-    } else {
-      const data = (res.data as any)?.data ?? res.data;
-      setResult(data ?? null);
-      setStatus('success');
-      // Save to query execution history
-      saveHistoryItem(sqlToExecute, data?.rowCount ?? 0, data?.executionTimeMs ?? 0);
-      // Auto-save query on successful run
-      handleSaveQuery();
-    }
+  function revealLocation(line: number, column: number) {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.revealLineInCenter(line);
+    editor.setPosition({ lineNumber: line, column });
+    editor.focus();
   }
 
-  // Keyboard shortcut listener (Ctrl+Enter, Ctrl+S)
+  function showErrorMarker(error: SqlRunError) {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    const model = editor?.getModel?.();
+    const location = errorLocation(error);
+    if (!monaco || !model || !location) return;
+    const lastLine = model.getLineCount();
+    const line = Math.min(Math.max(1, location.line), lastLine);
+    let range;
+    if (location.exact) {
+      const word = model.getWordAtPosition({ lineNumber: line, column: location.column });
+      range = {
+        startLineNumber: line,
+        startColumn: location.column,
+        endLineNumber: line,
+        endColumn: word ? word.endColumn : location.column + 1,
+      };
+    } else {
+      const endLine = Math.min(Math.max(line, location.endLine), lastLine);
+      range = { startLineNumber: line, startColumn: 1, endLineNumber: endLine, endColumn: model.getLineMaxColumn(endLine) };
+    }
+    monaco.editor.setModelMarkers(model, MARKER_OWNER, [
+      { ...range, message: error.message, severity: monaco.MarkerSeverity.Error },
+    ]);
+  }
+
+  // Run the selection, or the whole script, against the project's database
+  async function runQuery() {
+    if (status === 'running') return;
+    const editor = editorRef.current;
+    const model = editor?.getModel?.();
+    const selection = editor?.getSelection?.();
+    let text = sqlCode;
+    let origin = { line: 1, column: 1 };
+    if (model && selection && !selection.isEmpty()) {
+      text = model.getValueInRange(selection);
+      origin = { line: selection.startLineNumber, column: selection.startColumn };
+    } else if (model) {
+      text = model.getValue();
+    }
+    if (!text.trim()) return;
+
+    clearMarkers();
+    setResult(null);
+    setRunError(null);
+
+    if (text.length > MAX_SQL_LENGTH) {
+      setRunError({
+        status: 400,
+        message: `The script is ${text.length.toLocaleString('en-US')} characters; the limit is ${MAX_SQL_LENGTH.toLocaleString('en-US')}. Run a smaller part by selecting it.`,
+        origin,
+      });
+      setStatus('error');
+      return;
+    }
+
+    setStatus('running');
+    setRunningSince(Date.now());
+
+    // Only send `role` when it is not the default, so older API versions keep working.
+    const res = await api.post<SqlExecutionResult>(`/api/v1/projects/${slug}/database/query`, {
+      sql: text,
+      ...(role !== 'owner' ? { role } : {}),
+    });
+    setRunningSince(null);
+
+    if (!res.success || !res.data) {
+      const details = isSqlErrorDetails(res.error?.details) ? res.error?.details : undefined;
+      const error: SqlRunError = {
+        status: res.error?.status,
+        message: res.error?.message ?? 'Query execution failed',
+        details,
+        origin,
+      };
+      setRunError(error);
+      setStatus('error');
+      showErrorMarker(error);
+      saveHistoryItem({
+        sql: text,
+        rowCount: 0,
+        durationMs: details?.executionTimeMs ?? 0,
+        status: 'error',
+        error: error.message.slice(0, 200),
+        role,
+      });
+      return;
+    }
+
+    const data = res.data;
+    const statements = normaliseResults(data);
+    setResult(data);
+    setStatus('success');
+    saveHistoryItem({
+      sql: text,
+      rowCount: data.rowCount ?? 0,
+      durationMs: data.executionTimeMs ?? 0,
+      status: 'success',
+      statementCount: statements.length,
+      role,
+    });
+    // Auto-save the query on a successful run (existing behaviour)
+    handleSaveQuery();
+    if (statements.some((r) => DDL_COMMAND.test(r.command ?? ''))) void loadMetadata();
+  }
+
+  // Monaco commands are registered once, so they call the latest handlers through refs.
+  const runRef = React.useRef(runQuery);
+  const saveRef = React.useRef(handleSaveQuery);
+  runRef.current = runQuery;
+  saveRef.current = handleSaveQuery;
+
+  function handleEditorMount(editor: any, monaco: any) {
+    editorRef.current = editor;
+    monacoRef.current = monaco;
+    registerSqlCompletion(monaco);
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => void runRef.current());
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveRef.current());
+    editor.onDidChangeCursorSelection(() => {
+      const selection = editor.getSelection();
+      if (selection && !selection.isEmpty()) {
+        setSelectedText(editor.getModel()?.getValueInRange(selection) ?? '');
+      } else {
+        setSelectedText('');
+      }
+    });
+  }
+
+  // Shortcuts when focus is outside the editor (Monaco handles its own)
   function handleKeyDown(e: React.KeyboardEvent) {
+    if ((e.target as HTMLElement).closest?.('.monaco-editor')) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
-      runQuery();
+      void runQuery();
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
@@ -445,89 +601,65 @@ export default function SqlEditorPage() {
     }
   }
 
+  // Drag the divider to resize the editor and results panes
+  function startResize(e: React.PointerEvent) {
+    e.preventDefault();
+    const container = splitContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    let latest = editorPct;
+    const onMove = (ev: PointerEvent) => {
+      latest = Math.min(85, Math.max(20, ((ev.clientY - rect.top) / rect.height) * 100));
+      setEditorPct(latest);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      try {
+        localStorage.setItem(splitStorageKey, String(Math.round(latest)));
+      } catch {}
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  function resizeWithKeyboard(e: React.KeyboardEvent) {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    setEditorPct((pct) => Math.min(85, Math.max(20, pct + (e.key === 'ArrowUp' ? -5 : 5))));
+  }
+
   // Filter queries
-  const filteredQueries = queries.filter((q) =>
-    q.name.toLowerCase().includes(searchFilter.toLowerCase())
-  );
+  const filteredQueries = queries.filter((q) => q.name.toLowerCase().includes(searchFilter.toLowerCase()));
   const favoriteQueries = filteredQueries.filter((q) => q.isFavorite);
   const privateQueries = filteredQueries.filter((q) => q.folder === 'private');
-
-  // Helper to trigger file downloads
-  function downloadFile(content: string, filename: string, type: string) {
-    const blob = new Blob([content], { type });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }
-
-  // Export CSV
-  function exportCsv() {
-    if (!result) return;
-    const header = result.columns.join(',');
-    const rows = result.rows.map((row) =>
-      result.columns
-        .map((col) => {
-          const val = row[col];
-          if (val === null || val === undefined) return '';
-          const s = String(val);
-          return s.includes(',') || s.includes('"') || s.includes('\n')
-            ? `"${s.replace(/"/g, '""')}"`
-            : s;
-        })
-        .join(',')
-    );
-    const csv = [header, ...rows].join('\n');
-    downloadFile(csv, `query_export_${Date.now()}.csv`, 'text/csv');
-  }
-
-  // Export JSON
-  function exportJson() {
-    if (!result) return;
-    const json = JSON.stringify(result.rows, null, 2);
-    downloadFile(json, `query_export_${Date.now()}.json`, 'application/json');
-  }
-
-  // Copy CSV
-  async function copyCsv() {
-    if (!result) return;
-    const csv = [
-      result.columns.join(','),
-      ...result.rows.map((r) =>
-        result.columns.map((c) => JSON.stringify(r[c] ?? '')).join(',')
-      ),
-    ].join('\n');
-    await navigator.clipboard.writeText(csv);
-    setCopiedCsv(true);
-    setTimeout(() => setCopiedCsv(false), 2000);
-  }
+  const filteredHistory = searchFilter
+    ? queryHistory.filter((h) => h.sql.toLowerCase().includes(searchFilter.toLowerCase()))
+    : queryHistory;
 
   const isCurrentDirty = dirtyQueries[activeQueryId] ?? false;
+  const roleOption = ROLE_OPTIONS.find((r) => r.value === role)!;
 
   return (
     <div
-      className="flex flex-col h-[calc(100vh-3.5rem)] w-full overflow-hidden bg-background select-none text-foreground"
+      ref={rootRef}
+      className="flex flex-col h-[calc(100vh-3.5rem)] w-full overflow-hidden bg-background text-foreground"
       onKeyDown={handleKeyDown}
     >
-      {/* ── Top Header / Tab Bar (Supabase Style) ───────────────── */}
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-border bg-muted/40 px-2 gap-2">
-        {/* Left: Sidebar Toggle + Open Tabs */}
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1">
+      {/* ── Top Header / Tab Bar (wraps the actions onto a second row when space is short) ── */}
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between border-b border-border bg-muted/40 px-2 py-1 gap-x-2 gap-y-1 select-none">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 basis-32 min-w-0">
           <button
             onClick={() => setShowLeftSidebar(!showLeftSidebar)}
             className="flex h-7 w-7 items-center justify-center rounded border border-border bg-background text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 shadow-xs"
             title="Toggle SQL Editor sidebar"
+            aria-label="Toggle SQL Editor sidebar"
           >
             <PanelLeft className="h-3.5 w-3.5" />
           </button>
 
           <div className="h-4 w-px bg-border mx-1 shrink-0" />
 
-          {/* Open Tabs */}
           {openTabIds.map((tabId) => {
             const query = queries.find((q) => q.id === tabId);
             if (!query) return null;
@@ -539,31 +671,24 @@ export default function SqlEditorPage() {
                 key={tabId}
                 onClick={() => setActiveQueryId(tabId)}
                 className={cn(
-                  'group flex items-center gap-2 h-7 px-2.5 rounded-t text-xs cursor-pointer select-none border transition-all shrink-0',
+                  'group flex items-center gap-2 h-7 px-2.5 rounded-t text-xs cursor-pointer border transition-all shrink-0',
                   isActive
                     ? 'bg-background border-border border-b-transparent text-foreground font-medium shadow-xs'
-                    : 'bg-transparent border-transparent text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                    : 'bg-transparent border-transparent text-muted-foreground hover:text-foreground hover:bg-muted/60',
                 )}
               >
-                {/* [SQL] Badge Icon */}
                 <span className="rounded bg-muted px-1 py-0.2 text-[9px] font-mono text-muted-foreground font-bold tracking-wider">
                   SQL
                 </span>
-
-                <span className="truncate max-w-[150px] italic font-normal text-xs">
-                  {query.name}
-                </span>
-
-                {/* Dirty indicator or close button */}
+                <span className="truncate max-w-[150px] italic font-normal text-xs">{query.name}</span>
                 <div className="flex items-center justify-center w-3.5 h-3.5 ml-0.5">
-                  {isDirty ? (
-                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400 group-hover:hidden" />
-                  ) : null}
+                  {isDirty ? <span className="h-1.5 w-1.5 rounded-full bg-amber-400 group-hover:hidden" /> : null}
                   <button
                     onClick={(e) => handleCloseTab(tabId, e)}
+                    aria-label={`Close ${query.name}`}
                     className={cn(
                       'h-3.5 w-3.5 rounded flex items-center justify-center hover:bg-white/10 text-muted-foreground hover:text-foreground',
-                      isDirty ? 'hidden group-hover:flex' : 'opacity-0 group-hover:opacity-100'
+                      isDirty ? 'hidden group-hover:flex' : 'opacity-0 group-hover:opacity-100',
                     )}
                   >
                     <X className="h-2.5 w-2.5" />
@@ -573,20 +698,19 @@ export default function SqlEditorPage() {
             );
           })}
 
-          {/* + Add Query Tab */}
           <button
             onClick={handleCreateNewQuery}
             className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-white/5 transition-colors shrink-0"
             title="Create new query"
+            aria-label="Create new query"
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {/* Right Action Bar */}
-        <div className="flex items-center gap-2 shrink-0">
-          {/* Saved Status Indicator */}
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground font-mono mr-1">
+        {/* Right action bar */}
+        <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="hidden md:flex items-center gap-1.5 text-xs text-muted-foreground font-mono mr-1">
             {savedFeedback ? (
               <span className="flex items-center gap-1 text-emerald-400 text-[11px]">
                 <Check className="h-3 w-3" /> Saved
@@ -600,40 +724,65 @@ export default function SqlEditorPage() {
             )}
           </div>
 
-          {/* More options menu */}
-          <button className="flex h-7 w-7 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted">
-            <MoreVertical className="h-3.5 w-3.5" />
-          </button>
+          {/* Role selector */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                className={cn(
+                  'flex items-center gap-1.5 rounded-md border px-2 sm:px-2.5 py-1 text-xs font-mono shadow-xs',
+                  role === 'owner'
+                    ? 'border-amber-500/40 bg-amber-500/5 text-amber-700 dark:text-amber-300'
+                    : 'border-emerald-500/40 bg-emerald-500/5 text-emerald-700 dark:text-emerald-300',
+                )}
+                title={`Run as ${roleOption.label}: ${roleOption.description}`}
+              >
+                {role === 'owner' ? <ShieldAlert className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+                <span className="hidden sm:inline text-muted-foreground">Role</span>
+                <span>{roleOption.label}</span>
+                <ChevronDown className="h-3 w-3 opacity-60" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-80">
+              <DropdownMenuLabel className="text-xs">Run queries as</DropdownMenuLabel>
+              <DropdownMenuRadioGroup value={role} onValueChange={(v) => setRole(v as SqlRoleMode)}>
+                {ROLE_OPTIONS.map((option) => (
+                  <DropdownMenuRadioItem key={option.value} value={option.value} className="items-start py-2">
+                    <div>
+                      <div className="font-mono text-xs font-semibold">{option.label}</div>
+                      <div className="text-[11px] text-muted-foreground">{option.description}</div>
+                    </div>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <p className="px-2 py-1.5 text-[11px] text-muted-foreground">
+                anon and authenticated are for testing RLS policies. They are not a security boundary: a script can
+                change its own role.
+              </p>
+            </DropdownMenuContent>
+          </DropdownMenu>
 
-          {/* Database Selector Pill */}
-          <div className="flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground font-mono shadow-xs">
-            <Database className="h-3.5 w-3.5 text-emerald-500" />
-            <span>Database</span>
-            <ChevronDown className="h-3 w-3 text-muted-foreground opacity-60" />
-          </div>
-
-          {/* Save Button */}
           <Button
             variant="ghost"
             size="sm"
             onClick={handleSaveQuery}
-            className="h-7 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted"
+            className="h-7 gap-1.5 px-2 sm:px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted"
             title="Save query (Ctrl+S)"
           >
             <Save className="h-3.5 w-3.5" />
-            <span>Save</span>
-            <span className="text-[10px] text-muted-foreground/60 font-mono">Ctrl S</span>
+            <span className="hidden sm:inline">Save</span>
+            <span className="hidden lg:inline text-[10px] text-muted-foreground/60 font-mono">Ctrl S</span>
           </Button>
 
-          {/* Prominent Emerald Run Button */}
           <button
-            onClick={runQuery}
+            onClick={() => void runQuery()}
             disabled={status === 'running'}
+            title={selectedText.trim() ? 'Run the selected SQL (Ctrl+Enter)' : 'Run the script (Ctrl+Enter)'}
             className={cn(
-              'flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-all',
+              'flex items-center gap-1.5 rounded-md px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-all',
               status === 'running'
                 ? 'bg-emerald-700 opacity-60 cursor-not-allowed'
-                : 'bg-emerald-600 hover:bg-emerald-500 active:scale-95'
+                : 'bg-emerald-600 hover:bg-emerald-500 active:scale-95',
             )}
           >
             {status === 'running' ? (
@@ -641,34 +790,43 @@ export default function SqlEditorPage() {
             ) : (
               <Play className="h-3.5 w-3.5 fill-white" />
             )}
-            <span>{selectedText.trim() ? 'Run selected' : 'Run'}</span>
-            <span className="rounded bg-emerald-700/80 px-1 py-0.2 text-[10px] font-mono text-emerald-100">
+            <span>{status === 'running' ? 'Running' : selectedText.trim() ? 'Run selected' : 'Run'}</span>
+            <span className="hidden lg:inline rounded bg-emerald-700/80 px-1 py-0.2 text-[10px] font-mono text-emerald-100">
               Ctrl ↵
             </span>
           </button>
         </div>
       </div>
 
-      {/* ── Main IDE Body ──────────────────────────────────────── */}
-      <div className="flex flex-1 overflow-hidden">
-        {/* Left Queries Tree Sidebar (Supabase Style) */}
+      {/* ── Main body ──────────────────────────────────────── */}
+      <div className="relative flex flex-1 overflow-hidden">
+        {showLeftSidebar && isNarrow && (
+          <div
+            className="absolute inset-0 z-20 bg-black/30"
+            onClick={() => setShowLeftSidebar(false)}
+            aria-hidden="true"
+          />
+        )}
+
         {showLeftSidebar && (
-          <aside className="w-60 shrink-0 border-r border-border bg-sidebar flex flex-col overflow-hidden">
-            {/* Header: SQL Editor title */}
+          <aside
+            className={cn(
+              'w-60 shrink-0 border-r border-border bg-sidebar flex flex-col overflow-hidden select-none',
+              isNarrow && 'absolute inset-y-0 left-0 z-30 shadow-xl',
+            )}
+          >
             <div className="flex h-9 items-center justify-between px-3 border-b border-border/60">
-              <span className="text-xs font-semibold tracking-wide text-foreground">
-                SQL Editor
-              </span>
+              <span className="text-xs font-semibold tracking-wide text-foreground">SQL Editor</span>
               <button
                 onClick={handleCreateNewQuery}
                 className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted"
                 title="New query"
+                aria-label="New query"
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            {/* Search row with sort + new */}
             <div className="p-2 border-b border-border/60 flex items-center gap-1.5">
               <div className="relative flex-1">
                 <Search className="absolute left-2 top-2 h-3 w-3 text-muted-foreground/60" />
@@ -679,65 +837,39 @@ export default function SqlEditorPage() {
                   className="h-7 pl-6 pr-2 text-xs bg-background border-border font-mono"
                 />
               </div>
-              <button
-                onClick={handleCreateNewQuery}
-                className="flex h-7 w-7 items-center justify-center rounded border border-border bg-background text-muted-foreground hover:text-foreground hover:bg-muted shrink-0 shadow-xs"
-                title="New query"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
             </div>
 
-            {/* Tree Navigation: SHARED, FAVORITES, PRIVATE (3), LOGS */}
             <div className="flex-1 overflow-y-auto p-1.5 space-y-1 text-xs">
               {/* 1. SHARED */}
               <div>
                 <button
-                  onClick={() =>
-                    setCollapsedGroups((prev) => ({ ...prev, shared: !prev.shared }))
-                  }
+                  onClick={() => setCollapsedGroups((prev) => ({ ...prev, shared: !prev.shared }))}
                   className="w-full flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold text-muted-foreground/70 uppercase tracking-wider hover:text-foreground transition-colors"
                 >
-                  {collapsedGroups.shared ? (
-                    <ChevronRight className="h-3 w-3" />
-                  ) : (
-                    <ChevronDown className="h-3 w-3" />
-                  )}
+                  {collapsedGroups.shared ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                   <span>SHARED</span>
                 </button>
                 {!collapsedGroups.shared && (
-                  <div className="pl-4 py-1 text-[11px] text-muted-foreground/50 italic">
-                    No shared queries
-                  </div>
+                  <div className="pl-4 py-1 text-[11px] text-muted-foreground/50 italic">No shared queries</div>
                 )}
               </div>
 
               {/* 2. FAVORITES */}
               <div>
                 <button
-                  onClick={() =>
-                    setCollapsedGroups((prev) => ({ ...prev, favorites: !prev.favorites }))
-                  }
+                  onClick={() => setCollapsedGroups((prev) => ({ ...prev, favorites: !prev.favorites }))}
                   className="w-full flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold text-muted-foreground/70 uppercase tracking-wider hover:text-foreground transition-colors"
                 >
-                  {collapsedGroups.favorites ? (
-                    <ChevronRight className="h-3 w-3" />
-                  ) : (
-                    <ChevronDown className="h-3 w-3" />
-                  )}
+                  {collapsedGroups.favorites ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                   <span>FAVORITES</span>
                   {favoriteQueries.length > 0 && (
-                    <span className="text-[10px] text-muted-foreground/60 ml-0.5">
-                      ({favoriteQueries.length})
-                    </span>
+                    <span className="text-[10px] text-muted-foreground/60 ml-0.5">({favoriteQueries.length})</span>
                   )}
                 </button>
                 {!collapsedGroups.favorites && (
                   <div className="space-y-0.5 pl-2">
                     {favoriteQueries.length === 0 ? (
-                      <div className="py-1 text-[11px] text-muted-foreground/50 italic pl-2">
-                        No favorites yet
-                      </div>
+                      <div className="py-1 text-[11px] text-muted-foreground/50 italic pl-2">No favorites yet</div>
                     ) : (
                       favoriteQueries.map((q) => (
                         <div
@@ -747,7 +879,7 @@ export default function SqlEditorPage() {
                             'group flex items-center justify-between px-2 py-1 rounded text-xs cursor-pointer transition-colors',
                             activeQueryId === q.id
                               ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium'
-                              : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                              : 'text-muted-foreground hover:text-foreground hover:bg-muted/60',
                           )}
                         >
                           <div className="flex items-center gap-2 truncate">
@@ -767,19 +899,13 @@ export default function SqlEditorPage() {
                 )}
               </div>
 
-              {/* 3. PRIVATE (N) — Expanded in Screenshot */}
+              {/* 3. PRIVATE */}
               <div>
                 <button
-                  onClick={() =>
-                    setCollapsedGroups((prev) => ({ ...prev, private: !prev.private }))
-                  }
+                  onClick={() => setCollapsedGroups((prev) => ({ ...prev, private: !prev.private }))}
                   className="w-full flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold text-muted-foreground/70 uppercase tracking-wider hover:text-foreground transition-colors"
                 >
-                  {collapsedGroups.private ? (
-                    <ChevronRight className="h-3 w-3" />
-                  ) : (
-                    <ChevronDown className="h-3 w-3" />
-                  )}
+                  {collapsedGroups.private ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                   <span>PRIVATE ({privateQueries.length})</span>
                 </button>
 
@@ -798,50 +924,46 @@ export default function SqlEditorPage() {
                             'group flex items-center justify-between px-2 py-1.5 rounded text-xs cursor-pointer transition-colors',
                             isActive
                               ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium'
-                              : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                              : 'text-muted-foreground hover:text-foreground hover:bg-muted/60',
                           )}
                         >
                           <div className="flex items-center gap-2 truncate flex-1 min-w-0">
-                            {/* [SQL] Badge */}
                             <span className="rounded bg-muted px-1 py-0.2 text-[8px] font-mono text-muted-foreground font-bold shrink-0">
                               SQL
                             </span>
-
                             {isEditing ? (
                               <input
                                 autoFocus
                                 value={editingTitleText}
                                 onChange={(e) => setEditingTitleText(e.target.value)}
                                 onBlur={handleFinishRename}
+                                onClick={(e) => e.stopPropagation()}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') handleFinishRename();
                                   if (e.key === 'Escape') setEditingTitleId(null);
                                 }}
                                 className="h-5 px-1 bg-background text-foreground text-xs rounded border border-emerald-500 w-full outline-none"
+                                aria-label="Query name"
                               />
                             ) : (
                               <span className="truncate italic font-normal">{q.name}</span>
                             )}
                           </div>
 
-                          {/* Quick Actions (Favorite + Delete) */}
-                          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity shrink-0 ml-1">
+                          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0 ml-1">
                             <button
                               onClick={(e) => handleToggleFavorite(q.id, e)}
                               className="text-muted-foreground hover:text-amber-400"
                               title="Favorite"
+                              aria-label="Favorite"
                             >
-                              <Star
-                                className={cn(
-                                  'h-3 w-3',
-                                  q.isFavorite && 'fill-amber-400 text-amber-400'
-                                )}
-                              />
+                              <Star className={cn('h-3 w-3', q.isFavorite && 'fill-amber-400 text-amber-400')} />
                             </button>
                             <button
                               onClick={(e) => handleStartRename(q, e)}
                               className="text-muted-foreground hover:text-foreground"
                               title="Rename"
+                              aria-label="Rename"
                             >
                               <Edit2 className="h-2.5 w-2.5" />
                             </button>
@@ -850,6 +972,7 @@ export default function SqlEditorPage() {
                                 onClick={(e) => handleDeleteQuery(q.id, e)}
                                 className="text-muted-foreground hover:text-destructive"
                                 title="Delete query"
+                                aria-label="Delete query"
                               >
                                 <Trash2 className="h-2.5 w-2.5" />
                               </button>
@@ -862,61 +985,76 @@ export default function SqlEditorPage() {
                 )}
               </div>
 
-              {/* 4. LOGS & HISTORY */}
+              {/* 4. HISTORY */}
               <div>
-                <button
-                  onClick={() =>
-                    setCollapsedGroups((prev) => ({ ...prev, logs: !prev.logs }))
-                  }
-                  className="w-full flex items-center justify-between px-2 py-1 text-[11px] font-semibold text-muted-foreground/70 uppercase tracking-wider hover:text-foreground transition-colors"
-                >
-                  <div className="flex items-center gap-1.5">
-                    {collapsedGroups.logs ? (
-                      <ChevronRight className="h-3 w-3" />
-                    ) : (
-                      <ChevronDown className="h-3 w-3" />
-                    )}
+                <div className="flex items-center justify-between">
+                  <button
+                    onClick={() => setCollapsedGroups((prev) => ({ ...prev, logs: !prev.logs }))}
+                    className="flex flex-1 items-center gap-1.5 px-2 py-1 text-[11px] font-semibold text-muted-foreground/70 uppercase tracking-wider hover:text-foreground transition-colors"
+                  >
+                    {collapsedGroups.logs ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                     <span>HISTORY / LOGS</span>
-                  </div>
-                  {queryHistory.length > 0 && (
-                    <span className="text-[10px] text-muted-foreground font-mono">
-                      ({queryHistory.length})
-                    </span>
+                    {queryHistory.length > 0 && (
+                      <span className="text-[10px] text-muted-foreground font-mono normal-case">({queryHistory.length})</span>
+                    )}
+                  </button>
+                  {!collapsedGroups.logs && queryHistory.length > 0 && (
+                    <button
+                      onClick={clearHistory}
+                      className="px-2 text-[10px] text-muted-foreground hover:text-destructive"
+                      title="Clear history"
+                    >
+                      Clear
+                    </button>
                   )}
-                </button>
+                </div>
                 {!collapsedGroups.logs && (
                   <div className="space-y-0.5 pl-2 mt-1">
-                    {queryHistory.length === 0 ? (
-                      <div className="pl-2 py-1 text-[11px] text-muted-foreground/50 italic">
-                        No query history yet
-                      </div>
+                    {filteredHistory.length === 0 ? (
+                      <div className="pl-2 py-1 text-[11px] text-muted-foreground/50 italic">No query history yet</div>
                     ) : (
-                      queryHistory.slice(0, 15).map((item) => (
-                        <div
-                          key={item.id}
-                          onClick={() => {
-                            setSqlCode(item.sql);
-                          }}
-                          className="group flex flex-col p-1.5 rounded hover:bg-muted/60 cursor-pointer transition-colors"
-                          title="Click to load into editor"
-                        >
-                          <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-                            <span className="font-mono text-emerald-500 font-semibold">
-                              {item.rowCount} rows · {item.durationMs}ms
+                      filteredHistory.slice(0, 25).map((item) => {
+                        const failed = item.status === 'error';
+                        return (
+                          <div
+                            key={item.id}
+                            onClick={() => openNewQuery(`History · ${firstLine(item.sql)}`, item.sql, 'h')}
+                            className="group flex flex-col p-1.5 rounded hover:bg-muted/60 cursor-pointer transition-colors"
+                            title={`${failed ? `Failed: ${item.error ?? ''}\n\n` : ''}${item.sql.slice(0, 500)}\n\nClick to open in a new tab`}
+                          >
+                            <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                              <span
+                                className={cn(
+                                  'flex items-center gap-1 font-mono font-semibold',
+                                  failed ? 'text-destructive' : 'text-emerald-500',
+                                )}
+                              >
+                                {failed ? <CircleAlert className="h-3 w-3" /> : <CircleCheck className="h-3 w-3" />}
+                                {failed
+                                  ? 'error'
+                                  : `${item.rowCount} rows · ${Math.round(item.durationMs)}ms`}
+                                {item.role && item.role !== 'owner' && <span className="font-normal">· {item.role}</span>}
+                              </span>
+                              <span>
+                                {new Date(item.executedAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  second: '2-digit',
+                                })}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11px] text-foreground/80 truncate mt-0.5">
+                              {item.sql.replace(/\s+/g, ' ').slice(0, 60)}
                             </span>
-                            <span>{new Date(item.executedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
                           </div>
-                          <span className="font-mono text-[11px] text-foreground/80 truncate mt-0.5">
-                            {item.sql.replace(/\s+/g, ' ').slice(0, 50)}
-                          </span>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 )}
               </div>
 
-              {/* Templates section */}
+              {/* Templates */}
               <div className="pt-4 border-t border-border/40">
                 <span className="px-2 py-1 text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-wider block">
                   TEMPLATES
@@ -925,23 +1063,7 @@ export default function SqlEditorPage() {
                   {TEMPLATES.map((t) => (
                     <button
                       key={t.id}
-                      onClick={() => {
-                        const newId = `t-${Date.now()}`;
-                        const newQuery: SavedQuery = {
-                          id: newId,
-                          name: t.name,
-                          sql: t.sql,
-                          folder: 'private',
-                          isFavorite: false,
-                          createdAt: Date.now(),
-                          updatedAt: Date.now(),
-                        };
-                        const updated = [newQuery, ...queries];
-                        setQueries(updated);
-                        saveQueriesToStorage(updated);
-                        setOpenTabIds((prev) => [...prev, newId]);
-                        setActiveQueryId(newId);
-                      }}
+                      onClick={() => openNewQuery(t.name, t.sql, 't')}
                       className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-xs text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors text-left truncate"
                     >
                       <Sparkles className="h-3 w-3 shrink-0 text-amber-500" />
@@ -954,26 +1076,15 @@ export default function SqlEditorPage() {
           </aside>
         )}
 
-        {/* Center: Monaco Editor & Bottom Results */}
-        <div className="flex flex-1 flex-col overflow-hidden">
-          {/* Top Monaco Editor Pane */}
-          <div className="flex-[3] min-h-[240px] overflow-hidden bg-background border-b border-border">
+        {/* Editor and results, split by a draggable divider */}
+        <div ref={splitContainerRef} className="flex flex-1 min-w-0 flex-col overflow-hidden">
+          <div className="min-h-[120px] overflow-hidden bg-background" style={{ height: `${editorPct}%` }}>
             <MonacoEditor
               height="100%"
               language="sql"
               value={sqlCode}
               onChange={handleCodeChange}
-              onMount={(editor) => {
-                editor.onDidChangeCursorSelection(() => {
-                  const selection = editor.getSelection();
-                  if (selection && !selection.isEmpty()) {
-                    const text = editor.getModel()?.getValueInRange(selection);
-                    setSelectedText(text ?? '');
-                  } else {
-                    setSelectedText('');
-                  }
-                });
-              }}
+              onMount={handleEditorMount}
               theme={resolvedTheme === 'light' ? 'vs' : 'vs-dark'}
               options={{
                 minimap: { enabled: false },
@@ -983,177 +1094,49 @@ export default function SqlEditorPage() {
                 scrollBeyondLastLine: false,
                 wordWrap: 'on',
                 tabSize: 2,
+                insertSpaces: true,
+                autoIndent: 'full',
                 renderLineHighlight: 'line',
                 smoothScrolling: true,
                 cursorBlinking: 'smooth',
                 padding: { top: 10, bottom: 10 },
                 lineNumbersMinChars: 3,
-                folding: false,
+                folding: true,
+                automaticLayout: true,
+                fixedOverflowWidgets: true,
+                quickSuggestions: { other: true, comments: false, strings: false },
+                suggestOnTriggerCharacters: true,
+                acceptSuggestionOnEnter: 'smart',
+                tabCompletion: 'on',
+                bracketPairColorization: { enabled: true },
+                matchBrackets: 'always',
               }}
             />
           </div>
 
-          {/* Bottom Results & Chart Area */}
-          <div className="flex-[2] min-h-[160px] flex flex-col overflow-hidden bg-background">
-            {/* Results Tab Bar */}
-            <div className="flex h-8 shrink-0 items-center justify-between border-b border-border bg-card px-4">
-              <div className="flex items-center gap-4 text-xs font-medium">
-                <button
-                  onClick={() => setActiveTab('results')}
-                  className={cn(
-                    'h-8 border-b-2 transition-colors flex items-center gap-1.5',
-                    activeTab === 'results'
-                      ? 'border-emerald-500 text-foreground font-semibold'
-                      : 'border-transparent text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  <Table2 className="h-3.5 w-3.5" />
-                  Results
-                  {result && (
-                    <span className="text-[10px] text-muted-foreground font-mono">
-                      ({result.rowCount})
-                    </span>
-                  )}
-                </button>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize editor and results"
+            aria-valuenow={Math.round(editorPct)}
+            aria-valuemin={20}
+            aria-valuemax={85}
+            tabIndex={0}
+            onPointerDown={startResize}
+            onKeyDown={resizeWithKeyboard}
+            className="group relative h-1.5 shrink-0 cursor-row-resize border-y border-border bg-muted/40 hover:bg-emerald-500/20 focus:outline-none focus-visible:bg-emerald-500/30"
+          >
+            <div className="absolute left-1/2 top-1/2 h-0.5 w-8 -translate-x-1/2 -translate-y-1/2 rounded bg-muted-foreground/30 group-hover:bg-emerald-500/60" />
+          </div>
 
-                <button
-                  onClick={() => setActiveTab('chart')}
-                  className={cn(
-                    'h-8 border-b-2 transition-colors flex items-center gap-1.5',
-                    activeTab === 'chart'
-                      ? 'border-emerald-500 text-foreground font-semibold'
-                      : 'border-transparent text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  <BarChart3 className="h-3.5 w-3.5" />
-                  Chart
-                </button>
-              </div>
-
-              {/* Status and Action Helpers */}
-              <div className="flex items-center gap-3 text-xs">
-                {status === 'running' && (
-                  <span className="flex items-center gap-1.5 text-muted-foreground text-xs font-mono">
-                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                    Executing query...
-                  </span>
-                )}
-
-                {status === 'success' && result && (
-                  <div className="flex items-center gap-3 text-xs text-muted-foreground font-mono">
-                    <span className="flex items-center gap-1 text-emerald-500">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      Success
-                    </span>
-                    <span>{result.rowCount} rows</span>
-                    <span>{result.executionTimeMs}ms</span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={copyCsv}
-                      className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                    >
-                      {copiedCsv ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                      CSV
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={exportCsv}
-                      className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground border-border"
-                      title="Download as CSV file"
-                    >
-                      ⬇ CSV
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={exportJson}
-                      className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground border-border"
-                      title="Download as JSON file"
-                    >
-                      ⬇ JSON
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Content Body */}
-            <div className="flex-1 overflow-auto p-4 font-mono text-xs">
-              {status === 'idle' && !result && !queryError && (
-                <div className="flex flex-col items-center justify-center h-full text-muted-foreground gap-2">
-                  <p>Click <strong className="text-foreground">Run</strong> to execute your query</p>
-                  <span className="text-[11px] text-muted-foreground/60">
-                    Use Ctrl+Enter to run instantly, Ctrl+S to save
-                  </span>
-                </div>
-              )}
-
-              {queryError && (
-                <div className="rounded-md border border-destructive/50 bg-destructive/10 p-3 text-destructive">
-                  <div className="flex items-center gap-2 font-semibold">
-                    <AlertCircle className="h-4 w-4" />
-                    <span>Query Error</span>
-                  </div>
-                  <p className="mt-1 text-xs whitespace-pre-wrap">{queryError.message}</p>
-                </div>
-              )}
-
-              {result && activeTab === 'results' && (
-                <div className="h-full overflow-auto border border-border rounded-md">
-                  <table className="w-full text-left text-xs border-collapse">
-                    <thead className="bg-muted/40 sticky top-0 z-10 border-b border-border">
-                      <tr>
-                        {result.columns.map((col) => (
-                          <th key={col} className="px-3 py-2 font-semibold text-muted-foreground border-r border-border last:border-r-0 whitespace-nowrap">
-                            {col}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border">
-                      {result.rows.length === 0 ? (
-                        <tr>
-                          <td colSpan={result.columns.length} className="px-3 py-6 text-center text-muted-foreground">
-                            No rows returned
-                          </td>
-                        </tr>
-                      ) : (
-                        result.rows.map((row, idx) => (
-                          <tr key={idx} className="hover:bg-muted/20 transition-colors">
-                            {result.columns.map((col) => {
-                              const val = row[col];
-                              return (
-                                <td key={col} className="px-3 py-1.5 border-r border-border last:border-r-0 whitespace-nowrap max-w-xs truncate">
-                                  {val === null || val === undefined ? (
-                                    <span className="text-muted-foreground/40 italic">NULL</span>
-                                  ) : typeof val === 'object' ? (
-                                    JSON.stringify(val)
-                                  ) : (
-                                    String(val)
-                                  )}
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              {result && activeTab === 'chart' && (
-                <div className="flex flex-col items-center justify-center h-full text-muted-foreground gap-2">
-                  <BarChart3 className="h-8 w-8 text-emerald-500 opacity-60" />
-                  <p>Chart visualization ready for {result.rowCount} data rows</p>
-                  <p className="text-[11px] text-muted-foreground/60">
-                    Switch to Results view to inspect or export CSV data
-                  </p>
-                </div>
-              )}
-            </div>
+          <div className="min-h-[140px] flex-1 overflow-hidden">
+            <ResultsPanel
+              status={status}
+              result={result}
+              error={runError}
+              runningSince={runningSince}
+              onRevealLocation={revealLocation}
+            />
           </div>
         </div>
       </div>
