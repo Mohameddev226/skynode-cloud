@@ -86,6 +86,31 @@ pnpm dev
    sudo ufw enable
    ```
 
+### Database schema (migrations)
+
+The control-plane schema is applied with Prisma migrations (`apps/api/prisma/migrations`).
+
+- **Render / `npm start`**: `start:prod` runs `prisma generate`, then `prisma migrate deploy`
+  (applies only the migrations not yet recorded in the `_prisma_migrations` table), then starts the
+  API. It never drops tables or data. If a migration fails, the API does not start and the deploy
+  fails.
+- **Docker image**: run `npx prisma migrate deploy` (in `apps/api`, with `DATABASE_URL` set)
+  before starting a new image version.
+- **New, empty database**: nothing to do; the first start creates all tables.
+- **Database created earlier with `prisma db push`** (every database set up before this change):
+  mark the baseline as applied once, before the first deploy of this version; otherwise the start
+  fails with error P3005 ("The database schema is not empty"). First confirm that the database
+  matches `schema.prisma` (exit code 0 = identical):
+  ```bash
+  cd apps/api
+  npx prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --exit-code
+  npx prisma migrate resolve --applied 20261216000000_baseline
+  ```
+- **Changing the schema**: edit `schema.prisma`, run
+  `npm --workspace @skynode/api run prisma:migrate:dev -- --name <change>` against a local
+  database, review the generated SQL, and commit the new migration folder. Never run
+  `prisma db push` against production.
+
 ### Production Checklist
 
 - [ ] Strong, unique passwords for all services
@@ -96,5 +121,6 @@ pnpm dev
 - [ ] Redis not exposed publicly
 - [ ] Firewall configured
 - [ ] Backup schedule configured
+- [ ] `npx prisma migrate status` reports the database schema is up to date
 - [ ] Monitoring enabled
 - [ ] Audit logging verified
