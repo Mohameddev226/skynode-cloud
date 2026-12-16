@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
   NotFoundException,
   BadRequestException,
+  ServiceUnavailableException,
   Logger,
   Inject,
   Optional,
@@ -32,6 +33,22 @@ const ARGON2_OPTIONS: argon2.Options = {
 const SESSION_TTL = 7 * 24 * 60 * 60; // 7 days in seconds
 const MAX_FAILED_LOGINS = 10;
 const LOCKOUT_DURATION_MIN = 30;
+
+/**
+ * Email of the retired GitHub "mock" account. Older builds signed anyone in as this account
+ * when GitHub OAuth was not configured. It is kept only so that it can be refused: no session
+ * of this account is accepted, and no GitHub identity can claim it.
+ */
+export const RETIRED_GITHUB_MOCK_EMAIL = 'github.developer@skynode.dev';
+
+/** GitHub sign-in needs real OAuth credentials. There is no mock or simulation mode. */
+export function isGithubOAuthConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.GITHUB_CLIENT_ID?.trim() && env.GITHUB_CLIENT_SECRET?.trim());
+}
+
+function isRetiredMockAccount(email: unknown): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase() === RETIRED_GITHUB_MOCK_EMAIL;
+}
 
 @Injectable()
 export class AuthService {
@@ -232,6 +249,10 @@ export class AuthService {
       try {
         const data = JSON.parse(cached);
         if (new Date(data.expiresAt) > new Date()) {
+          if (isRetiredMockAccount(data?.email)) {
+            this.logger.warn('Refused a session of the retired GitHub mock account');
+            return null;
+          }
           return data;
         }
         // Expired — clean up
@@ -255,6 +276,12 @@ export class AuthService {
       if (session) {
         await this.prisma.session.delete({ where: { id: session.id } }).catch(() => {});
       }
+      return null;
+    }
+
+    // Refused, not deleted: the session row stays in the database for investigation.
+    if (isRetiredMockAccount(session.user?.email)) {
+      this.logger.warn('Refused a session of the retired GitHub mock account');
       return null;
     }
 
@@ -454,81 +481,87 @@ export class AuthService {
    * finds or registers the platform user, and creates a session.
    */
   async handleGitHubCallback(code: string, ip: string, userAgent: string) {
+    // There is no mock or simulation mode: GitHub sign-in needs real OAuth credentials.
+    if (!isGithubOAuthConfigured()) {
+      throw new ServiceUnavailableException('GitHub sign-in is not available');
+    }
+    // Codes of the retired mock flow (mock_...) are refused before GitHub is contacted.
+    if (typeof code !== 'string' || !code.trim() || /^mock_/i.test(code.trim())) {
+      throw new BadRequestException('Invalid GitHub authorization code');
+    }
+
     let email = '';
     let name = '';
     let avatarUrl = '';
 
-    const clientId = process.env.GITHUB_CLIENT_ID;
-    const clientSecret = process.env.GITHUB_CLIENT_SECRET;
+    const clientId = (process.env.GITHUB_CLIENT_ID ?? '').trim();
+    const clientSecret = (process.env.GITHUB_CLIENT_SECRET ?? '').trim();
 
-    if (clientId && clientSecret && code && !code.startsWith('mock_')) {
-      // 1. Exchange code for access token
-      const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          client_id: clientId,
-          client_secret: clientSecret,
-          code,
-        }),
-      });
+    // 1. Exchange code for access token
+    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+      }),
+    });
 
-      const tokenData = (await tokenRes.json()) as any;
-      if (!tokenData?.access_token) {
-        throw new BadRequestException(
-          tokenData?.error_description || 'Failed to exchange GitHub authorization code',
-        );
-      }
+    const tokenData = (await tokenRes.json()) as any;
+    if (!tokenData?.access_token) {
+      throw new BadRequestException(
+        tokenData?.error_description || 'Failed to exchange GitHub authorization code',
+      );
+    }
 
-      const accessToken = tokenData.access_token;
+    const accessToken = tokenData.access_token;
 
-      // 2. Fetch GitHub user profile
-      const userRes = await fetch('https://api.github.com/user', {
+    // 2. Fetch GitHub user profile
+    const userRes = await fetch('https://api.github.com/user', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'User-Agent': 'SkyNode-Cloud',
+      },
+    });
+
+    if (!userRes.ok) {
+      throw new BadRequestException('Failed to fetch user profile from GitHub');
+    }
+
+    const ghUser = (await userRes.json()) as any;
+    name = ghUser.name || ghUser.login || 'GitHub User';
+    avatarUrl = ghUser.avatar_url || '';
+    email = ghUser.email || '';
+
+    // If email is private on GitHub, fetch from /user/emails
+    if (!email) {
+      const emailsRes = await fetch('https://api.github.com/user/emails', {
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'User-Agent': 'SkyNode-Cloud',
         },
       });
-
-      if (!userRes.ok) {
-        throw new BadRequestException('Failed to fetch user profile from GitHub');
+      if (emailsRes.ok) {
+        const emails = (await emailsRes.json()) as any[];
+        const primary = emails.find((e: any) => e.primary && e.verified) || emails[0];
+        if (primary) email = primary.email;
       }
+    }
 
-      const ghUser = (await userRes.json()) as any;
-      name = ghUser.name || ghUser.login || 'GitHub User';
-      avatarUrl = ghUser.avatar_url || '';
-      email = ghUser.email || '';
-
-      // If email is private on GitHub, fetch from /user/emails
-      if (!email) {
-        const emailsRes = await fetch('https://api.github.com/user/emails', {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'User-Agent': 'SkyNode-Cloud',
-          },
-        });
-        if (emailsRes.ok) {
-          const emails = (await emailsRes.json()) as any[];
-          const primary = emails.find((e: any) => e.primary && e.verified) || emails[0];
-          if (primary) email = primary.email;
-        }
-      }
-
-      if (!email) {
-        email = `${ghUser.login}@users.noreply.github.com`;
-      }
-    } else {
-      // Local development simulation mode when GitHub OAuth credentials aren't set
-      this.logger.log('Executing GitHub OAuth in local development mode');
-      email = 'github.developer@skynode.dev';
-      name = 'GitHub Developer';
-      avatarUrl = 'https://avatars.githubusercontent.com/u/9919?v=4';
+    if (!email) {
+      email = `${ghUser.login}@users.noreply.github.com`;
     }
 
     email = email.toLowerCase().trim();
+
+    // The retired mock account can never be claimed by a GitHub identity.
+    if (isRetiredMockAccount(email)) {
+      throw new UnauthorizedException('This account cannot sign in with GitHub');
+    }
 
     // 3. Find or create user
     let user = await this.prisma.platformUser.findUnique({

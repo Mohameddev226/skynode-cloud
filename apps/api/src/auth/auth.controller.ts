@@ -13,11 +13,12 @@ import {
   HttpStatus,
   UseGuards,
   Logger,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiCookieAuth } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
-import { AuthService } from './auth.service';
+import { AuthService, isGithubOAuthConfigured } from './auth.service';
 import {
   RegisterDto,
   LoginDto,
@@ -92,15 +93,18 @@ export class AuthController {
 
   @Get('github')
   @ApiOperation({ summary: 'Initiate GitHub OAuth login' })
+  @ApiResponse({ status: 302, description: 'Redirect to GitHub' })
+  @ApiResponse({ status: 503, description: 'GitHub sign-in is not configured' })
   githubLogin(@Res() res: Response) {
-    const clientId = process.env.GITHUB_CLIENT_ID;
+    // There is no mock or simulation mode: without real OAuth credentials GitHub sign-in is unavailable.
+    if (!isGithubOAuthConfigured()) {
+      this.logger.warn('GitHub sign-in requested, but GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET are not configured');
+      throw new ServiceUnavailableException('GitHub sign-in is not available');
+    }
+
+    const clientId = (process.env.GITHUB_CLIENT_ID ?? '').trim();
     const apiUrl = process.env.API_URL || 'http://localhost:4000';
     const redirectUri = `${apiUrl}/api/v1/auth/github/callback`;
-
-    if (!clientId) {
-      this.logger.log('GITHUB_CLIENT_ID not configured, initiating dev simulation');
-      return res.redirect(`${apiUrl}/api/v1/auth/github/callback?code=mock_github_dev`);
-    }
 
     const githubAuthUrl = `https://github.com/login/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=user:email`;
     return res.redirect(githubAuthUrl);
