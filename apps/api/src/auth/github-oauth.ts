@@ -33,10 +33,32 @@ export const GITHUB_STATE_TTL_MS = 10 * 60 * 1000;
 /** The one code the local-development mock redirect produces. */
 export const GITHUB_MOCK_CODE = 'mock_github_dev';
 /**
- * The identity the mock signs in. Older builds signed ANYONE in as this account
- * (also in production), so a real GitHub identity is never allowed to reach it.
+ * Email of the RETIRED mock account. Builds up to 69e3681 signed ANYONE in as this
+ * account, also in production. It is kept only so that it can be refused: no session
+ * of this account is accepted (AuthService.validateSession), and no GitHub identity
+ * can claim it.
  */
-export const GITHUB_MOCK_EMAIL = 'github.developer@skynode.dev';
+export const RETIRED_GITHUB_MOCK_EMAIL = 'github.developer@skynode.dev';
+/**
+ * The identity the local-development mock signs in. Deliberately NOT the retired
+ * address above (whose sessions are always refused). ".invalid" is a reserved,
+ * undeliverable domain, so no real mailbox or verified GitHub email can match it.
+ */
+export const GITHUB_MOCK_EMAIL = 'github.mock@skynode.invalid';
+
+const normalizedEmail = (email: unknown): string =>
+  typeof email === 'string' ? email.trim().toLowerCase() : '';
+
+/** True for the retired mock account, whose sessions are never accepted. */
+export function isRetiredGithubMockEmail(email: unknown): boolean {
+  return normalizedEmail(email) === RETIRED_GITHUB_MOCK_EMAIL;
+}
+
+/** Emails no real GitHub identity may sign in as: the retired account and the local mock's. */
+export function isReservedGithubMockEmail(email: unknown): boolean {
+  const e = normalizedEmail(email);
+  return e === RETIRED_GITHUB_MOCK_EMAIL || e === GITHUB_MOCK_EMAIL;
+}
 
 // Shared with the other development-only switches (see common/utils/dev-mode.util.ts).
 export { apiBaseUrl, isLocalDevelopment };
@@ -119,7 +141,7 @@ export interface VerifiedGithubIdentity {
 export const MOCK_GITHUB_IDENTITY: VerifiedGithubIdentity = {
   githubId: 0,
   login: 'local-developer',
-  name: 'GitHub Developer',
+  name: 'Local GitHub Mock',
   avatarUrl: 'https://avatars.githubusercontent.com/u/9919?v=4',
   email: GITHUB_MOCK_EMAIL,
 };

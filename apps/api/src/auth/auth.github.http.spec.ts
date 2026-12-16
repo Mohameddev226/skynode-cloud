@@ -7,6 +7,10 @@ import { AuthService } from './auth.service';
 import { HttpExceptionFilter } from '../common/filters/http-exception.filter';
 import { GITHUB_LOGIN_MESSAGES, GITHUB_MOCK_CODE, GithubLoginError } from './github-oauth';
 
+// Real HTTP round trips: the first request to a fresh Nest app can exceed Jest's 5 s default
+// while several test files run in parallel.
+jest.setTimeout(20_000);
+
 /**
  * H1 over real HTTP: the GitHub sign-in routes with the real controller,
  * cookie parsing and redirects; only AuthService is mocked.

@@ -1,9 +1,12 @@
 import {
   GITHUB_MOCK_EMAIL,
   GithubLoginError,
+  RETIRED_GITHUB_MOCK_EMAIL,
   fetchVerifiedGithubIdentity,
   generateOAuthState,
   isMockRequestedButRefused,
+  isReservedGithubMockEmail,
+  isRetiredGithubMockEmail,
   logSafe,
   oauthStatesMatch,
   resolveGithubOAuthMode,
@@ -207,5 +210,25 @@ describe('logSafe (untrusted text in log lines)', () => {
     expect(logSafe('access_denied')).toBe('access_denied');
     expect(logSafe(['a', 'b'])).toBe('a?b');
     expect(logSafe('x'.repeat(500), 10)).toBe('xxxxxxxxxx');
+  });
+});
+
+describe('reserved mock addresses (hotfix 855565a)', () => {
+  it('the local mock does not sign in as the retired account', () => {
+    expect(GITHUB_MOCK_EMAIL).not.toBe(RETIRED_GITHUB_MOCK_EMAIL);
+    expect(GITHUB_MOCK_EMAIL.endsWith('.invalid')).toBe(true);
+  });
+  it.each([
+    [RETIRED_GITHUB_MOCK_EMAIL, true, true],
+    ['  GitHub.Developer@SkyNode.DEV ', true, true],
+    [GITHUB_MOCK_EMAIL, false, true],
+    [GITHUB_MOCK_EMAIL.toUpperCase(), false, true],
+    ['someone@example.test', false, false],
+    ['github.developer@skynode.dev.evil.test', false, false],
+    [undefined, false, false],
+    [42, false, false],
+  ])('%j: retired=%s reserved=%s', (email, retired, reserved) => {
+    expect(isRetiredGithubMockEmail(email)).toBe(retired);
+    expect(isReservedGithubMockEmail(email)).toBe(reserved);
   });
 });

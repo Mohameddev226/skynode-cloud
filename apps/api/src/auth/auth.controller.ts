@@ -130,6 +130,11 @@ export class AuthController {
 
   @Get('github')
   @ApiOperation({ summary: 'Initiate GitHub OAuth login' })
+  @ApiResponse({
+    status: 302,
+    description:
+      'Redirect to GitHub; when GitHub sign-in is not configured, redirect to the dashboard login page with an error message',
+  })
   githubLogin(@Res() res: Response) {
     const env = process.env;
     if (isMockRequestedButRefused(env)) {

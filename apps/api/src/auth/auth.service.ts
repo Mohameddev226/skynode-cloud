@@ -16,11 +16,12 @@ import { MailService } from '../mail/mail.service';
 import type Redis from 'ioredis';
 import {
   GITHUB_MOCK_CODE,
-  GITHUB_MOCK_EMAIL,
   GithubLoginError,
   MOCK_GITHUB_IDENTITY,
   VerifiedGithubIdentity,
   fetchVerifiedGithubIdentity,
+  isReservedGithubMockEmail,
+  isRetiredGithubMockEmail,
   resolveGithubOAuthMode,
 } from './github-oauth';
 import {
@@ -250,6 +251,10 @@ export class AuthService {
       try {
         const data = JSON.parse(cached);
         if (new Date(data.expiresAt) > new Date()) {
+          if (isRetiredGithubMockEmail(data?.email)) {
+            this.logger.warn('Refused a session of the retired GitHub mock account');
+            return null;
+          }
           return data;
         }
         // Expired — clean up
@@ -273,6 +278,12 @@ export class AuthService {
       if (session) {
         await this.prisma.session.delete({ where: { id: session.id } }).catch(() => {});
       }
+      return null;
+    }
+
+    // Refused, not deleted: the session row stays in the database for investigation.
+    if (isRetiredGithubMockEmail(session.user?.email)) {
+      this.logger.warn('Refused a session of the retired GitHub mock account');
       return null;
     }
 
@@ -501,15 +512,20 @@ export class AuthService {
 
     let identity: VerifiedGithubIdentity;
     if (mode === 'real') {
+      // Codes of the retired mock flow ("mock_…") are refused before GitHub is contacted
+      // (hotfix 855565a): with real credentials they can only be forgeries.
+      if (typeof code !== 'string' || /^\s*mock_/i.test(code)) {
+        throw new GithubLoginError('state', 'mock authorization code refused (GitHub sign-in is in real mode)');
+      }
       identity = await fetchVerifiedGithubIdentity({
         clientId: (env.GITHUB_CLIENT_ID ?? '').trim(),
         clientSecret: (env.GITHUB_CLIENT_SECRET ?? '').trim(),
         code,
       });
-      if (identity.email === GITHUB_MOCK_EMAIL) {
+      if (isReservedGithubMockEmail(identity.email)) {
         throw new GithubLoginError(
           'blocked_identity',
-          `GitHub user ${identity.login} maps to the retired mock account`,
+          `GitHub user ${identity.login} maps to a reserved mock account`,
         );
       }
     } else if (mode === 'mock') {

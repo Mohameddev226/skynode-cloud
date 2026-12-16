@@ -2,7 +2,7 @@ import { Test } from '@nestjs/testing';
 import { AuthService } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { REDIS_CLIENT } from '../redis/redis.module';
-import { GITHUB_MOCK_CODE, GITHUB_MOCK_EMAIL, GithubLoginError } from './github-oauth';
+import { GITHUB_MOCK_CODE, GITHUB_MOCK_EMAIL, GithubLoginError, RETIRED_GITHUB_MOCK_EMAIL } from './github-oauth';
 
 /**
  * H1 — the GitHub callback: mode comes from configuration only, only verified
@@ -95,8 +95,9 @@ describe('AuthService.handleGitHubCallback', () => {
   ])('never honours a mock code with real credentials (%s)', async (_label, env) => {
     setEnv(env);
     githubVouchesFor('someone@example.test');
-    await expect(failureOf(service.handleGitHubCallback(GITHUB_MOCK_CODE, 'ip', 'ua'))).resolves.toBe('upstream');
-    expect(fetchSpy).toHaveBeenCalledTimes(1); // the code went to GitHub, which refused it
+    await expect(failureOf(service.handleGitHubCallback(GITHUB_MOCK_CODE, 'ip', 'ua'))).resolves.toBe('state');
+    // Since the hotfix merge (855565a) a "mock_" code is refused before GitHub is contacted.
+    expect(fetchSpy).not.toHaveBeenCalled();
     expect(prisma.platformUser.findUnique).not.toHaveBeenCalled();
     expect(prisma.platformUser.create).not.toHaveBeenCalled();
     expect(prisma.session.create).not.toHaveBeenCalled();
@@ -147,9 +148,12 @@ describe('AuthService.handleGitHubCallback', () => {
     expect(prisma.session.create).not.toHaveBeenCalled();
   });
 
-  it('never lets a real GitHub identity reach the retired mock account', async () => {
+  it.each([
+    ['the retired mock account', RETIRED_GITHUB_MOCK_EMAIL],
+    ["the local mock's address", GITHUB_MOCK_EMAIL],
+  ])('never lets a real GitHub identity reach %s', async (_label, email) => {
     realMode();
-    githubVouchesFor(GITHUB_MOCK_EMAIL);
+    githubVouchesFor(email);
     await expect(failureOf(service.handleGitHubCallback('good-code', 'ip', 'ua'))).resolves.toBe('blocked_identity');
     expect(prisma.platformUser.findUnique).not.toHaveBeenCalled();
     expect(prisma.session.create).not.toHaveBeenCalled();
