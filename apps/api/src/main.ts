@@ -8,6 +8,8 @@ import { AppModule } from './app.module';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
+import { csrfOriginGuard } from './common/middleware/csrf-origin.middleware';
+import { isSharedDeployment, publicExampleSecrets, shortSecrets } from './config/secret-safety';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -19,6 +21,18 @@ async function bootstrap() {
     logger.error(`Missing required environment variables: ${missing.join(', ')}`);
     logger.error('Set them in .env or your deployment config before starting.');
     process.exit(1);
+  }
+
+  // Published example secrets would let anyone forge tokens or derive project API keys.
+  if (isSharedDeployment(process.env)) {
+    const published = publicExampleSecrets(process.env);
+    if (published.length > 0) {
+      logger.error(`${published.join(', ')} still hold the public example value from .env.example.`);
+      logger.error('Generate new random values before starting (see the deployment notes).');
+      process.exit(1);
+    }
+    const short = shortSecrets(process.env);
+    if (short.length > 0) logger.warn(`${short.join(', ')} are shorter than 32 characters; use long random values.`);
   }
 
   const app = await NestFactory.create(AppModule, {
@@ -50,6 +64,24 @@ async function bootstrap() {
       'x-client-info',
     ],
   });
+
+  // ── CSRF ────────────────────────────────────────────────────
+  // The session cookie is SameSite=None in production (dashboard and API are different sites),
+  // so state-changing requests that carry it must come from a trusted origin.
+  // In production the dashboard reaches the API through the Netlify proxy, so its requests carry
+  // the dashboard origin (DASHBOARD_URL); direct callers come from CORS_ORIGINS or the API itself.
+  const csrfTrusted = [
+    ...corsOrigins.split(','),
+    configService.get<string>('DASHBOARD_URL', 'http://localhost:3000'),
+    configService.get<string>('API_URL', 'http://localhost:4000'),
+  ];
+  if (isSharedDeployment(process.env) && csrfTrusted.every((o) => /^\s*https?:\/\/(localhost|127\.0\.0\.1)(:|\/|\s*$)/i.test(o))) {
+    logger.error(
+      'DASHBOARD_URL / CORS_ORIGINS only name localhost: dashboard changes (POST/PUT/PATCH/DELETE) will be refused. ' +
+        'Set DASHBOARD_URL to the public dashboard origin.',
+    );
+  }
+  app.use(csrfOriginGuard(csrfTrusted));
 
   // ── Global prefix ──────────────────────────────────────────
   app.setGlobalPrefix('api/v1');

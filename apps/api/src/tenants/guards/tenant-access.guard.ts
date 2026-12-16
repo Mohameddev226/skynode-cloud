@@ -62,13 +62,11 @@ export class TenantAccessGuard implements CanActivate {
         keyProjectId = validated.projectId;
       }
 
-      const { payload, projectRef } = await this.appAuthService.resolveAndVerifyToken(
+      const { payload, projectRef } = await this.appAuthService.resolveAndVerifyAccessToken(
         bearer,
         identifier,
       );
-      if (!payload.sub) {
-        throw new UnauthorizedException('Invalid JWT subject');
-      }
+      await this.appAuthService.assertAccessSessionActiveForProject(projectRef, payload);
 
       const resolved = await this.appAuthService.resolveProject(projectRef);
       // A supplied key must belong to the same project the token was verified for.

@@ -38,11 +38,13 @@ export class ProjectAppAuthGuard implements CanActivate {
 
     if (!identifier) throw new UnauthorizedException('Missing project identifier');
 
-    const { payload, projectRef } = await this.appAuthService.resolveAndVerifyToken(
+    // Access tokens only: an MFA-challenge token (issued before the second factor) or a
+    // refresh token is refused, and the session must still exist (logout/revocation/ban).
+    const { payload, projectRef } = await this.appAuthService.resolveAndVerifyAccessToken(
       token,
       identifier,
     );
-    if (!payload.sub) throw new UnauthorizedException('Invalid token payload');
+    await this.appAuthService.assertAccessSessionActiveForProject(projectRef, payload);
 
     req.appUserId = payload.sub;
     req.appAuth = {

@@ -23,6 +23,7 @@ import {
 import type { Project } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  isUuid,
   isLookupableIdentifier,
   pickProjectByIdentifier,
   projectIdentifierConditions,
@@ -31,6 +32,8 @@ import { decrypt } from '../common/utils/crypto.util';
 import { ensureProjectDataPlaneSchema } from '../projects/provisioning/project-schema.initializer';
 import { MailService } from '../mail/mail.service';
 import { devAuthTokensExposedByConfig } from '../common/utils/dev-mode.util';
+
+export type AccessTokenPayload = jwt.JwtPayload & { sub: string; sid: string };
 
 export interface AppUser {
   id: string;
@@ -244,6 +247,57 @@ export class AppAuthService {
     return { payload, projectRef: resolved.ref };
   }
 
+  /**
+   * Verifies an end-user ACCESS token. Besides signature, issuer and expiry, the token must be
+   * an access token (refresh and MFA-challenge tokens are signed with the same key but are not
+   * access tokens: an MFA challenge is handed out BEFORE the second factor) and must name its
+   * user (sub) and session (sid). Tokens minted before the "type" claim existed are accepted.
+   */
+  verifyAccessToken(token: string, projectRef: string): AccessTokenPayload {
+    const payload = this.verifyToken(token, projectRef);
+    const type = payload['type'];
+    const sid = payload['sid'];
+    if (
+      (type !== undefined && type !== 'access') ||
+      typeof payload.sub !== 'string' ||
+      !isUuid(payload.sub) ||
+      typeof sid !== 'string' ||
+      !isUuid(sid)
+    ) {
+      throw new UnauthorizedException('Invalid or expired token');
+    }
+    return payload as AccessTokenPayload;
+  }
+
+  async resolveAndVerifyAccessToken(
+    token: string,
+    projectIdentifier: string,
+  ): Promise<{ payload: AccessTokenPayload; projectRef: string }> {
+    const resolved = await this.resolveProject(projectIdentifier);
+    return { payload: this.verifyAccessToken(token, resolved.ref), projectRef: resolved.ref };
+  }
+
+  /**
+   * An access token is only honoured while its session exists (logout, password reset, session
+   * revocation and bans delete or block it) and its user is not banned.
+   */
+  async assertAccessSessionActive(client: PoolClient, payload: AccessTokenPayload): Promise<void> {
+    const res = await client.query<{ is_banned: boolean }>(
+      `SELECT u.is_banned
+         FROM auth.sessions s
+         JOIN auth.users u ON u.id = s.user_id
+        WHERE s.id = $1 AND s.user_id = $2`,
+      [payload.sid, payload.sub],
+    );
+    const row = res.rows[0];
+    if (!row || row.is_banned) throw new UnauthorizedException('Session is no longer valid');
+  }
+
+  /** Same check for callers that do not hold a project connection. */
+  async assertAccessSessionActiveForProject(projectIdentifier: string, payload: AccessTokenPayload): Promise<void> {
+    await this.withProjectClient(projectIdentifier, (client) => this.assertAccessSessionActive(client, payload));
+  }
+
   async ensureSchema(client: PoolClient, projectRef?: string): Promise<void> {
     await ensureProjectDataPlaneSchema(client, {
       ref: projectRef,
@@ -319,6 +373,7 @@ export class AppAuthService {
     activeTenant: TenantMembershipSummary | null = null,
   ): TokenPair {
     const payload = {
+      type: 'access',
       sub: user.id,
       email: user.email,
       full_name: user.full_name,

@@ -1,6 +1,7 @@
 import { ExecutionContext, ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import * as jwt from 'jsonwebtoken';
 import { TenantApiGuard, ResolvedApiContext } from './guards/tenant-api.guard';
+import { AppAuthService } from '../app-auth/app-auth.service';
 import { ApiGatewayService } from './api-gateway.service';
 import { RealtimeService } from '../realtime/realtime.service';
 import { ProjectConnectionManager } from '../database-studio/project-connection.manager';
@@ -26,6 +27,7 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
   const TENANT_A_ID = '11111111-1111-1111-1111-111111111111';
   const TENANT_B_ID = '22222222-2222-2222-2222-222222222222';
   const USER_A_ID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const SESSION_A_ID = '5e551011-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
   const creds = {
     host: 'localhost',
@@ -55,7 +57,7 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
     let guard: TenantApiGuard;
     let mockClient: { query: jest.Mock };
     let mockProjectsService: { validateApiKey: jest.Mock; findOne: jest.Mock };
-    let mockAppAuthService: { resolveProject: jest.Mock; verifyToken: jest.Mock };
+    let mockAppAuthService: { resolveProject: jest.Mock; verifyToken: jest.Mock; verifyAccessToken: jest.Mock };
     let mockAuthService: { validateSession: jest.Mock };
 
     beforeEach(() => {
@@ -81,6 +83,10 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
           } catch {
             throw new UnauthorizedException('Invalid or expired token');
           }
+        }),
+        // The real access-token rules, on top of the mocked signature check above.
+        verifyAccessToken: jest.fn(function (this: unknown, token: string, ref: string) {
+          return AppAuthService.prototype.verifyAccessToken.call(mockAppAuthService, token, ref);
         }),
       };
       mockAuthService = {
@@ -146,7 +152,7 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
         ref: PROJECT_REF,
         role: 'anon',
       });
-      const token = signUserJwt({ sub: USER_A_ID, tenant_id: TENANT_A_ID, sid: 'sess-1' });
+      const token = signUserJwt({ sub: USER_A_ID, tenant_id: TENANT_A_ID, sid: SESSION_A_ID });
 
       // Simulate ensureSchema + auth.users + auth.sessions + empty membership for Tenant B
       mockClient.query
@@ -174,7 +180,7 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
     });
 
     it('blocks requests targeting a SUSPENDED tenant even if user has valid JWT', async () => {
-      const token = signUserJwt({ sub: USER_A_ID, tenant_id: TENANT_A_ID, sid: 'sess-1' });
+      const token = signUserJwt({ sub: USER_A_ID, tenant_id: TENANT_A_ID, sid: SESSION_A_ID });
 
       mockClient.query.mockImplementation(async (sql: string) => {
         if (sql.includes('FROM auth.users')) return { rows: [{ is_banned: false }] };
@@ -207,6 +213,51 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
       await expect(guard.canActivate(createMockExecutionContext(req))).rejects.toThrow(
         ForbiddenException,
       );
+    });
+
+    describe('only live ACCESS tokens reach the data plane (Stage 5)', () => {
+      const liveSessionDb = async (sql: string) => {
+        if (sql.includes('FROM auth.users')) return { rows: [{ is_banned: false }] };
+        if (sql.includes('FROM auth.sessions')) return { rows: [{ refresh_token_expires_at: new Date(Date.now() + 60000) }] };
+        return { rows: [] };
+      };
+      const restRequest = (token: string): any => ({
+        params: { identifier: PROJECT_REF },
+        headers: { authorization: `Bearer ${token}` },
+        query: {},
+      });
+
+      it.each([
+        ['an MFA-challenge token (issued before the second factor)', { sub: USER_A_ID, type: 'mfa_challenge' }],
+        ['a refresh-type JWT', { sub: USER_A_ID, sid: SESSION_A_ID, type: 'refresh' }],
+        ['a token without a session id', { sub: USER_A_ID }],
+        ['a token with an unknown type', { sub: USER_A_ID, sid: SESSION_A_ID, type: 'admin' }],
+        ['a token whose sub is not a user id', { sub: 'service', sid: SESSION_A_ID }],
+      ])('refuses %s', async (_label, claims) => {
+        mockClient.query.mockImplementation(liveSessionDb);
+        await expect(guard.canActivate(createMockExecutionContext(restRequest(signUserJwt(claims))))).rejects.toThrow(
+          UnauthorizedException,
+        );
+        expect(mockClient.query).not.toHaveBeenCalled();
+      });
+
+      it('refuses an access token whose session was logged out or revoked', async () => {
+        mockClient.query.mockImplementation(async (sql: string) =>
+          sql.includes('FROM auth.sessions') ? { rows: [] } : liveSessionDb(sql),
+        );
+        const token = signUserJwt({ type: 'access', sub: USER_A_ID, sid: SESSION_A_ID });
+        await expect(guard.canActivate(createMockExecutionContext(restRequest(token)))).rejects.toThrow(
+          UnauthorizedException,
+        );
+      });
+
+      it.each([
+        ['current access tokens (type "access")', { type: 'access', sub: USER_A_ID, sid: SESSION_A_ID }],
+        ['access tokens minted before the type claim existed', { sub: USER_A_ID, sid: SESSION_A_ID }],
+      ])('accepts %s with a live session', async (_label, claims) => {
+        mockClient.query.mockImplementation(liveSessionDb);
+        await expect(guard.canActivate(createMockExecutionContext(restRequest(signUserJwt(claims))))).resolves.toBe(true);
+      });
     });
 
     it('rejects JWT signed for another project (cross-project isolation)', async () => {

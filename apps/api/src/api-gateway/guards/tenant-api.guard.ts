@@ -86,7 +86,9 @@ export class TenantApiGuard implements CanActivate {
 
     // 1. Authenticated End-User JWT flow (takes precedence over service_role key when JWT is presented)
     if (bearer && !bearer.startsWith('sky_')) {
-      const payload = this.appAuthService.verifyToken(bearer, project.ref);
+      // Access tokens only (not refresh or MFA-challenge tokens); always carries sub + sid,
+      // so the session check below always runs.
+      const payload = this.appAuthService.verifyAccessToken(bearer, project.ref);
       const userId = payload.sub;
       if (!userId) {
         throw new UnauthorizedException('Invalid JWT subject');

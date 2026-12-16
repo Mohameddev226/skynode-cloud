@@ -50,9 +50,9 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnApplicationShu
     }
 
     if (params.token && !params.token.startsWith('sky_')) {
-      const payload = this.appAuthService.verifyToken(params.token, project.ref);
+      const payload = this.appAuthService.verifyAccessToken(params.token, project.ref);
+      await this.appAuthService.assertAccessSessionActiveForProject(project.ref, payload);
       const userId = payload.sub;
-      if (!userId) throw new Error('Invalid JWT subject');
 
       const requestedTenant =
         params.tenantId || (typeof payload['tenant_id'] === 'string' ? payload['tenant_id'] : null);

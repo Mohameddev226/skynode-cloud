@@ -8,7 +8,8 @@ import { TenantAccessGuard } from './tenant-access.guard';
 describe('TenantAccessGuard key/project consistency', () => {
   const projectsService = { validateApiKey: jest.fn(), findOne: jest.fn() };
   const appAuthService = {
-    resolveAndVerifyToken: jest.fn().mockResolvedValue({ payload: { sub: 'user-1' }, projectRef: 'pvictim00001' }),
+    resolveAndVerifyAccessToken: jest.fn().mockResolvedValue({ payload: { sub: 'user-1', sid: 'session-1' }, projectRef: 'pvictim00001' }),
+    assertAccessSessionActiveForProject: jest.fn().mockResolvedValue(undefined),
     resolveProject: jest.fn().mockResolvedValue({ id: 'victim-proj-id', ref: 'pvictim00001', slug: 'victim-app' }),
   };
   const guard = new TenantAccessGuard({ validateSession: jest.fn() } as any, projectsService as any, appAuthService as any);
