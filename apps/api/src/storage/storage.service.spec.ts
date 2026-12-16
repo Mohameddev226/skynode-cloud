@@ -22,10 +22,9 @@ jest.mock('@aws-sdk/s3-request-presigner', () => ({
 
 const mockPrisma = {
   project: {
-    findFirst: jest.fn().mockResolvedValue({
-      ref: 'pref1234567',
-      status: 'ACTIVE',
-    }),
+    findMany: jest.fn().mockResolvedValue([
+      { id: '0b6c3c52-1f6e-4a39-9d5e-2a9f5d1e7c11', ref: 'pref1234567', slug: 'my-app', status: 'ACTIVE' },
+    ]),
   },
 };
 
@@ -38,10 +37,9 @@ describe('StorageService', () => {
 
   beforeEach(async () => {
     mockSend.mockReset();
-    mockPrisma.project.findFirst.mockResolvedValue({
-      ref: 'pref1234567',
-      status: 'ACTIVE',
-    });
+    mockPrisma.project.findMany.mockResolvedValue([
+      { id: '0b6c3c52-1f6e-4a39-9d5e-2a9f5d1e7c11', ref: 'pref1234567', slug: 'my-app', status: 'ACTIVE' },
+    ]);
 
     const module = await Test.createTestingModule({
       providers: [
@@ -67,6 +65,31 @@ describe('StorageService', () => {
       expect(buckets).toHaveLength(1);
       expect(buckets[0]!.originalName).toBe('avatars');
       expect(buckets[0]!.name).toBe('skynode-p-pref1234567-avatars');
+    });
+
+    it.each(['first', 'second'])(
+      'uses the project whose ref matches even when another project has that text as its slug (%s)',
+      async (position) => {
+        const victim = { id: 'v-id', ref: 'pref1234567', slug: 'my-app', status: 'ACTIVE' };
+        const squatter = { id: 's-id', ref: 'pattacker000', slug: 'pref1234567', status: 'ACTIVE' };
+        mockPrisma.project.findMany.mockResolvedValueOnce(
+          position === 'first' ? [squatter, victim] : [victim, squatter],
+        );
+        mockSend.mockResolvedValueOnce({
+          Buckets: [
+            { Name: 'skynode-p-pref1234567-avatars', CreationDate: new Date() },
+            { Name: 'skynode-p-pattacker000-loot', CreationDate: new Date() },
+          ],
+        });
+
+        const buckets = await service.listBuckets('pref1234567');
+        expect(buckets.map((b) => b.name)).toEqual(['skynode-p-pref1234567-avatars']);
+      },
+    );
+
+    it('rejects unknown projects with 404', async () => {
+      mockPrisma.project.findMany.mockResolvedValueOnce([]);
+      await expect(service.listBuckets('nope')).rejects.toThrow('not found');
     });
   });
 

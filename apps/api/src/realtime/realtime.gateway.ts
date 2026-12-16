@@ -42,7 +42,8 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnApplicationShu
 
     if (params.apikey) {
       const validated = await this.projectsService.validateApiKey(project.ref, params.apikey);
-      if (!validated) {
+      // A key only ever authenticates for the project it was issued to.
+      if (!validated || validated.projectId !== project.id) {
         throw new Error('Invalid or revoked API key');
       }
       keyRole = validated.role;

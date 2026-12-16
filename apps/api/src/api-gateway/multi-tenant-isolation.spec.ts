@@ -222,6 +222,54 @@ describe('Universal Multi-Tenant Security & Isolation Suite', () => {
         UnauthorizedException,
       );
     });
+
+    it.each(['service_role', 'anon'] as const)(
+      'refuses a valid %s key that belongs to a different project than the URL resolved to',
+      async (role) => {
+        // e.g. a look-alike project whose slug equals this project's ref
+        mockProjectsService.validateApiKey.mockResolvedValue({
+          projectId: 'attacker-proj-id',
+          ref: 'pattacker001',
+          role,
+        });
+        const req: any = { params: { identifier: PROJECT_REF }, headers: { apikey: 'sky_x' }, query: {} };
+
+        await expect(guard.canActivate(createMockExecutionContext(req))).rejects.toThrow(
+          UnauthorizedException,
+        );
+        expect(req.apiContext).toBeUndefined();
+      },
+    );
+
+    it("refuses a platform session that owns only a look-alike project, not this one", async () => {
+      mockAuthService.validateSession.mockResolvedValue({ userId: 'attacker-user' });
+      // owner-scoped lookup finds the attacker's own project whose slug equals this ref
+      mockProjectsService.findOne.mockResolvedValue({ id: 'attacker-proj-id', ref: 'pattacker001' });
+      const req: any = {
+        params: { identifier: PROJECT_REF },
+        headers: {},
+        query: {},
+        cookies: { skynode_session: 'attacker-session' },
+      };
+
+      await expect(guard.canActivate(createMockExecutionContext(req))).rejects.toThrow(NotFoundException);
+      expect(req.apiContext).toBeUndefined();
+    });
+
+    it('lets the owning platform session in as service_role (Studio API explorer)', async () => {
+      mockAuthService.validateSession.mockResolvedValue({ userId: 'owner-user' });
+      mockProjectsService.findOne.mockResolvedValue({ id: 'proj-id-1', ref: PROJECT_REF });
+      const req: any = {
+        params: { identifier: PROJECT_REF },
+        headers: {},
+        query: {},
+        cookies: { skynode_session: 'owner-session' },
+      };
+
+      await expect(guard.canActivate(createMockExecutionContext(req))).resolves.toBe(true);
+      expect(req.apiContext).toMatchObject({ projectId: 'proj-id-1', apiRole: 'service_role' });
+      expect(mockProjectsService.findOne).toHaveBeenCalledWith(PROJECT_REF, 'owner-user');
+    });
   });
 
   describe('2. ApiGatewayService & ProjectConnectionManager (PostgreSQL RLS & Role Switching)', () => {

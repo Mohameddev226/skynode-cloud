@@ -4,7 +4,6 @@ import {
   Get,
   Put,
   Delete,
-  Patch,
   Body,
   Param,
   Query,
@@ -13,8 +12,6 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
-  ParseIntPipe,
-  DefaultValuePipe,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
@@ -32,15 +29,12 @@ import {
   AppVerifyEmailDto,
   AppMagicLinkRequestDto,
   AppMagicLinkVerifyDto,
-  UpdateAuthProviderDto,
   AppMfaCodeDto,
   AppMfaChallengeDto,
 } from './dto/app-auth.dto';
 import { ProjectAppAuthGuard } from './guards/project-app-auth.guard';
 import type { AppAuthRequestContext } from './guards/project-app-auth.guard';
 import { AppCurrentUser, AppAuthContext } from './decorators/app-current-user.decorator';
-import { AuthGuard } from '../common/guards/auth.guard';
-import { CurrentUser } from '../common/decorators/current-user.decorator';
 
 @Controller('projects/:ref/auth')
 export class AppAuthController {
@@ -363,114 +357,5 @@ export class AppAuthController {
     @Body() dto: AppSwitchTenantDto,
   ) {
     return this.appAuthService.switchTenant(ref, authCtx.userId, authCtx.sessionId, dto.tenant_id);
-  }
-
-  // ── Admin endpoints (platform auth required) ─────────────────────────────
-
-  @Get('admin/stats')
-  @UseGuards(AuthGuard)
-  async getStats(@Param('ref') ref: string) {
-    return this.appAuthService.getStats(ref);
-  }
-
-  @Post('admin/users')
-  @UseGuards(AuthGuard)
-  async createUser(@Param('ref') ref: string, @Body() dto: AppRegisterDto) {
-    return this.appAuthService.register(ref, dto.email, dto.password, dto.full_name);
-  }
-
-  @Get('admin/users')
-  @UseGuards(AuthGuard)
-  async listUsers(
-    @Param('ref') ref: string,
-    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
-    @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number,
-  ) {
-    return this.appAuthService.listUsers(ref, page, Math.min(limit, 100));
-  }
-
-  @Patch('admin/users/:userId/ban')
-  @UseGuards(AuthGuard)
-  @HttpCode(HttpStatus.NO_CONTENT)
-  async banUser(@Param('ref') ref: string, @Param('userId') userId: string) {
-    await this.appAuthService.banUser(ref, userId, true);
-  }
-
-  @Patch('admin/users/:userId/unban')
-  @UseGuards(AuthGuard)
-  @HttpCode(HttpStatus.NO_CONTENT)
-  async unbanUser(@Param('ref') ref: string, @Param('userId') userId: string) {
-    await this.appAuthService.banUser(ref, userId, false);
-  }
-
-  @Delete('admin/users/:userId')
-  @UseGuards(AuthGuard)
-  @HttpCode(HttpStatus.NO_CONTENT)
-  async deleteUser(@Param('ref') ref: string, @Param('userId') userId: string) {
-    await this.appAuthService.deleteUser(ref, userId);
-  }
-
-  @Delete('admin/users/:userId/mfa')
-  @UseGuards(AuthGuard)
-  @HttpCode(HttpStatus.NO_CONTENT)
-  async resetUserMfa(
-    @Param('ref') ref: string,
-    @Param('userId') userId: string,
-    @CurrentUser('userId') ownerId: string,
-  ) {
-    await this.appAuthExtensions.adminResetUserMfa(ref, ownerId, userId);
-  }
-
-  // ── Admin Provider & Session Management ──────────────────────────────────
-
-  @Get('admin/providers')
-  @UseGuards(AuthGuard)
-  async listAdminProviders(
-    @Param('ref') ref: string,
-    @CurrentUser('userId') ownerId: string,
-  ) {
-    return this.appAuthExtensions.listAdminProviders(ref, ownerId);
-  }
-
-  @Put('admin/providers/:provider')
-  @UseGuards(AuthGuard)
-  async upsertAdminProvider(
-    @Param('ref') ref: string,
-    @Param('provider') provider: string,
-    @CurrentUser('userId') ownerId: string,
-    @Body() dto: UpdateAuthProviderDto,
-  ) {
-    return this.appAuthExtensions.upsertProvider(ref, ownerId, provider, dto);
-  }
-
-  @Delete('admin/providers/:provider')
-  @UseGuards(AuthGuard)
-  async disableAdminProvider(
-    @Param('ref') ref: string,
-    @Param('provider') provider: string,
-    @CurrentUser('userId') ownerId: string,
-  ) {
-    return this.appAuthExtensions.disableProvider(ref, ownerId, provider);
-  }
-
-  @Get('admin/sessions')
-  @UseGuards(AuthGuard)
-  async adminListSessions(
-    @Param('ref') ref: string,
-    @Query('userId') userId: string | undefined,
-    @CurrentUser('userId') ownerId: string,
-  ) {
-    return this.appAuthExtensions.adminListSessions(ref, ownerId, userId);
-  }
-
-  @Delete('admin/sessions/:sessionId')
-  @UseGuards(AuthGuard)
-  @HttpCode(HttpStatus.NO_CONTENT)
-  async adminRevokeSession(
-    @Param('ref') ref: string,
-    @Param('sessionId') sessionId: string,
-    @CurrentUser('userId') ownerId: string,
-  ) {
-    await this.appAuthExtensions.adminRevokeSession(ref, ownerId, sessionId);
   }
 }

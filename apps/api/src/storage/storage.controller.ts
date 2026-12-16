@@ -13,25 +13,34 @@ import {
 import { StorageService } from './storage.service';
 import { CreateBucketDto, UploadUrlRequestDto } from './dto/storage.dto';
 import { AuthGuard } from '../common/guards/auth.guard';
+import { ProjectOwnerGuard } from '../common/guards/project-owner.guard';
+import { OwnedProjectRef } from '../common/decorators/owned-project.decorator';
 
+/**
+ * Project storage (dashboard) endpoints.
+ *
+ * Every route requires a platform session (AuthGuard) AND ownership of the
+ * project in the URL (ProjectOwnerGuard). Handlers act on the canonical ref the
+ * guard resolved, never on the raw `:ref` parameter.
+ */
 @Controller('projects/:ref/storage')
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, ProjectOwnerGuard)
 export class StorageController {
   constructor(private readonly storageService: StorageService) {}
 
   @Get('stats')
-  async getStats(@Param('ref') ref: string) {
+  async getStats(@OwnedProjectRef() ref: string) {
     return this.storageService.getStats(ref);
   }
 
   @Get('buckets')
-  async listBuckets(@Param('ref') ref: string) {
+  async listBuckets(@OwnedProjectRef() ref: string) {
     return this.storageService.listBuckets(ref);
   }
 
   @Post('buckets')
   async createBucket(
-    @Param('ref') ref: string,
+    @OwnedProjectRef() ref: string,
     @Body() dto: CreateBucketDto,
   ) {
     return this.storageService.createBucket(ref, dto.name, dto.isPublic);
@@ -40,7 +49,7 @@ export class StorageController {
   @Delete('buckets/:bucket')
   @HttpCode(HttpStatus.NO_CONTENT)
   async deleteBucket(
-    @Param('ref') ref: string,
+    @OwnedProjectRef() ref: string,
     @Param('bucket') bucket: string,
   ) {
     await this.storageService.deleteBucket(ref, bucket);
@@ -48,7 +57,7 @@ export class StorageController {
 
   @Get('buckets/:bucket/files')
   async listFiles(
-    @Param('ref') ref: string,
+    @OwnedProjectRef() ref: string,
     @Param('bucket') bucket: string,
     @Query('prefix') prefix?: string,
   ) {
@@ -57,7 +66,7 @@ export class StorageController {
 
   @Post('buckets/:bucket/upload-url')
   async getUploadUrl(
-    @Param('ref') ref: string,
+    @OwnedProjectRef() ref: string,
     @Param('bucket') bucket: string,
     @Body() dto: UploadUrlRequestDto,
   ) {
@@ -71,7 +80,7 @@ export class StorageController {
 
   @Get('buckets/:bucket/download-url')
   async getDownloadUrl(
-    @Param('ref') ref: string,
+    @OwnedProjectRef() ref: string,
     @Param('bucket') bucket: string,
     @Query('key') key: string,
   ) {
@@ -81,7 +90,7 @@ export class StorageController {
   @Delete('buckets/:bucket/files')
   @HttpCode(HttpStatus.NO_CONTENT)
   async deleteFile(
-    @Param('ref') ref: string,
+    @OwnedProjectRef() ref: string,
     @Param('bucket') bucket: string,
     @Query('key') key: string,
   ) {

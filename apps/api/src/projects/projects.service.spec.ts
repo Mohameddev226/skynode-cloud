@@ -236,4 +236,59 @@ describe('ProjectsService', () => {
       expect(res.message).toContain('deleted successfully');
     });
   });
+
+  describe('identifier resolution (C2: look-alike slugs)', () => {
+    // The attacker named a project after the victim's ref, so its slug is the victim's ref.
+    const victim = { id: 'v-id', ref: 'pvictim00001', slug: 'victim-app', ownerId: 'victim-owner', status: 'ACTIVE', apiKeys: [] };
+    const squatter = { id: 's-id', ref: 'pattacker001', slug: 'pvictim00001', ownerId: 'attacker-owner', status: 'ACTIVE', apiKeys: [] };
+    const matchesWhere = (row: any, where: Record<string, any>) =>
+      Object.entries(where).every(([k, v]) =>
+        v && typeof v === 'object' && 'not' in v ? row[k] !== v.not : row[k] === v,
+      );
+
+    beforeEach(() => {
+      // Look-alike first, as the database may return it first for an unordered lookup.
+      const rows = [squatter, victim];
+      mockPrisma.project.findFirst.mockImplementation(async ({ where }: any) =>
+        rows.find((r) => matchesWhere(r, where)) ?? null,
+      );
+    });
+    afterEach(() => mockPrisma.project.findFirst.mockReset());
+
+    it("validateApiKey never accepts the look-alike project's key for the victim's ref", async () => {
+      const derive = (type: string, p: { id: string; ref: string }) =>
+        (service as any).deriveDefaultApiKey(type, p.id, p.ref);
+      await expect(service.validateApiKey(victim.ref, derive('service_role', victim))).resolves.toMatchObject({
+        projectId: victim.id,
+        role: 'service_role',
+      });
+      await expect(service.validateApiKey(victim.ref, derive('service_role', squatter))).resolves.toBeNull();
+      await expect(service.validateApiKey(victim.ref, derive('anon', squatter))).resolves.toBeNull();
+    });
+
+    it('validateApiKey looks the ref up first, with an exact match instead of an unordered OR', async () => {
+      await service.validateApiKey(victim.ref, 'sky_anon_x');
+      const firstWhere = mockPrisma.project.findFirst.mock.calls[0][0].where;
+      expect(firstWhere).toMatchObject({ ref: victim.ref });
+      expect(firstWhere).not.toHaveProperty('OR');
+    });
+
+    it('findOne stays owner-scoped: each owner only ever gets their own project', async () => {
+      await expect(service.findOne(victim.ref, 'victim-owner')).resolves.toMatchObject({ id: victim.id });
+      // For the attacker the identifier names their own look-alike (by slug) — never the victim.
+      await expect(service.findOne(victim.ref, 'attacker-owner')).resolves.toMatchObject({ id: squatter.id });
+      await expect(service.findOne('victim-app', 'attacker-owner')).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it("getDataPlaneCredentials prefers the owner's project whose ref matches", async () => {
+      const own = { ...squatter, ownerId: 'victim-owner', id: 'own-2', ref: 'pvictim00002' };
+      const rows = [own, victim].map((r) => ({ ...r, dbHost: 'h', dbPort: 5432, dbName: `skynode_proj_${r.ref}`, dbUser: `proj_${r.ref}_admin`, dbPasswordEnc: encrypt('pw') }));
+      mockPrisma.project.findFirst.mockImplementation(async ({ where }: any) =>
+        rows.find((r) => matchesWhere(r, where)) ?? null,
+      );
+      await expect(service.getDataPlaneCredentials(victim.ref, 'victim-owner')).resolves.toMatchObject({
+        database: 'skynode_proj_pvictim00001',
+      });
+    });
+  });
 });

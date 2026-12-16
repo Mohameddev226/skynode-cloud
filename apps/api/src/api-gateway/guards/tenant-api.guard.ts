@@ -4,6 +4,7 @@ import {
   ExecutionContext,
   UnauthorizedException,
   ForbiddenException,
+  NotFoundException,
   Logger,
 } from '@nestjs/common';
 import type { Request } from 'express';
@@ -75,7 +76,9 @@ export class TenantApiGuard implements CanActivate {
     let keyRole: 'anon' | 'service_role' | null = null;
     if (keyToValidate) {
       const keyResult = await this.projectsService.validateApiKey(project.ref, keyToValidate);
-      if (!keyResult) {
+      // A key only ever authenticates for the project it was issued to — never for
+      // another project that some lookup happened to associate with this URL.
+      if (!keyResult || keyResult.projectId !== project.id) {
         throw new UnauthorizedException('Invalid or revoked API key');
       }
       keyRole = keyResult.role;
@@ -247,7 +250,12 @@ export class TenantApiGuard implements CanActivate {
     if (sessionToken) {
       const session = await this.authService.validateSession(sessionToken);
       if (session) {
-        await this.projectsService.findOne(project.ref, session.userId);
+        // The signed-in developer must own THIS project (the one whose database is
+        // used below), not merely some project of theirs matching the identifier.
+        const owned = await this.projectsService.findOne(project.ref, session.userId);
+        if (!owned || owned.id !== project.id) {
+          throw new NotFoundException('Project not found');
+        }
         req.apiContext = {
           projectId: project.id,
           projectRef: project.ref,

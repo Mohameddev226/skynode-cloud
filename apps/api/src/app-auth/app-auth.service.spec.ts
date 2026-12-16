@@ -38,8 +38,9 @@ const mockConfig = {
 
 const mockPrisma: any = {
   project: {
-    findFirst: jest.fn().mockResolvedValue({
+    findMany: jest.fn().mockResolvedValue([{
       id: 'proj-uuid',
+      ownerId: 'owner-uuid',
       ref: 'ptest1234567',
       slug: 'petromanage',
       dbHost: 'localhost',
@@ -48,7 +49,7 @@ const mockPrisma: any = {
       dbUser: 'proj_ptest1234567_admin',
       dbPasswordEnc: 'encrypted',
       status: 'ACTIVE',
-    }),
+    }]),
   },
 };
 
@@ -67,8 +68,9 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
 
     service = module.get<AppAuthService>(AppAuthService);
     jest.clearAllMocks();
-    mockPrisma.project.findFirst.mockResolvedValue({
+    mockPrisma.project.findMany.mockResolvedValue([{
       id: 'proj-uuid',
+      ownerId: 'owner-uuid',
       ref: 'ptest1234567',
       slug: 'petromanage',
       dbHost: 'localhost',
@@ -77,7 +79,7 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
       dbUser: 'proj_ptest1234567_admin',
       dbPasswordEnc: 'encrypted',
       status: 'ACTIVE',
-    });
+    }]);
   });
 
   describe('verifyToken', () => {
@@ -335,8 +337,9 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
     it.each(['PROVISIONING', 'ERROR', 'PAUSED', 'DELETING'])(
       'refuses (503) data-plane access to a %s project',
       async (status) => {
-        mockPrisma.project.findFirst.mockResolvedValueOnce({
+        mockPrisma.project.findMany.mockResolvedValueOnce([{
           id: 'proj-uuid',
+          ownerId: 'owner-uuid',
           ref: 'ptest1234567',
           slug: 'petromanage',
           dbHost: 'localhost',
@@ -345,11 +348,91 @@ describe('AppAuthService (Multi-Tenant Auth)', () => {
           dbUser: 'proj_ptest1234567_admin',
           dbPasswordEnc: 'encrypted',
           status,
-        });
+        }]);
         const before = mockConnManager.withClient.mock.calls.length;
         await expect(service.getStats('petromanage')).rejects.toBeInstanceOf(ServiceUnavailableException);
         expect(mockConnManager.withClient.mock.calls.length).toBe(before);
       },
     );
+  });
+
+  describe('project resolution (C2: identifier confusion and ownership)', () => {
+    const projectRow = (over: Record<string, unknown>) => ({
+      id: 'proj-uuid',
+      ownerId: 'owner-uuid',
+      ref: 'ptest1234567',
+      slug: 'petromanage',
+      dbHost: 'localhost',
+      dbPort: 5432,
+      dbName: 'skynode_proj_ptest1234567',
+      dbUser: 'proj_ptest1234567_admin',
+      dbPasswordEnc: 'encrypted',
+      status: 'ACTIVE',
+      ...over,
+    });
+    // An attacker named their project after the victim's ref, so its slug equals that ref.
+    const victim = projectRow({});
+    const squatter = projectRow({
+      id: 'attacker-proj-uuid',
+      ownerId: 'attacker-uuid',
+      ref: 'pattacker000',
+      slug: 'ptest1234567',
+      dbName: 'skynode_proj_pattacker000',
+      dbUser: 'proj_pattacker000_admin',
+    });
+
+    it.each([
+      ['squatter row first', [squatter, victim]],
+      ['victim row first', [victim, squatter]],
+    ])('a ref always resolves to the project with that ref (%s)', async (_label, rows) => {
+      mockPrisma.project.findMany.mockResolvedValueOnce(rows);
+      const resolved = await service.resolveProject('ptest1234567');
+      expect(resolved.ref).toBe('ptest1234567');
+      expect(resolved.creds.database).toBe('skynode_proj_ptest1234567');
+    });
+
+    it('still resolves a project by its slug when no ref matches', async () => {
+      mockPrisma.project.findMany.mockResolvedValueOnce([victim]);
+      await expect(service.resolveProject('petromanage')).resolves.toMatchObject({ ref: 'ptest1234567' });
+    });
+
+    it('returns 404 when nothing matches, and never queries for absurd identifiers', async () => {
+      mockPrisma.project.findMany.mockResolvedValueOnce([]);
+      await expect(service.resolveProject('nope')).rejects.toThrow('not found');
+      const calls = mockPrisma.project.findMany.mock.calls.length;
+      await expect(service.resolveProject('x'.repeat(500))).rejects.toThrow('not found');
+      await expect(service.resolveProject('')).rejects.toThrow('not found');
+      expect(mockPrisma.project.findMany.mock.calls.length).toBe(calls);
+    });
+
+    it('resolveProjectForOwner lets the owner through', async () => {
+      mockPrisma.project.findMany.mockResolvedValueOnce([victim]);
+      await expect(service.resolveProjectForOwner('ptest1234567', 'owner-uuid')).resolves.toMatchObject({
+        ref: 'ptest1234567',
+      });
+    });
+
+    it('resolveProjectForOwner refuses another user (403) before revealing the project state', async () => {
+      // The project is not ACTIVE: a non-owner must get 403, not the 503 that would reveal that.
+      mockPrisma.project.findMany.mockResolvedValueOnce([projectRow({ status: 'PAUSED' })]);
+      await expect(service.resolveProjectForOwner('ptest1234567', 'someone-else')).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+    });
+
+    it.each([undefined, null, ''])('resolveProjectForOwner refuses a missing owner id (%p)', async (ownerId) => {
+      mockPrisma.project.findMany.mockResolvedValueOnce([victim]);
+      await expect(service.resolveProjectForOwner('ptest1234567', ownerId as any)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+    });
+
+    it('resolveProjectForOwner cannot be steered to a project with a look-alike slug', async () => {
+      // The attacker asks for the victim's ref; resolution picks the victim, whom they do not own.
+      mockPrisma.project.findMany.mockResolvedValueOnce([squatter, victim]);
+      await expect(service.resolveProjectForOwner('ptest1234567', 'attacker-uuid')).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+    });
   });
 });

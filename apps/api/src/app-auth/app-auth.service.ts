@@ -20,7 +20,13 @@ import {
   ProjectDbCredentials,
   projectDatabaseUnavailable,
 } from '../database-studio/project-connection.manager';
+import type { Project } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isLookupableIdentifier,
+  pickProjectByIdentifier,
+  projectIdentifierConditions,
+} from '../common/utils/project-identifier.util';
 import { decrypt } from '../common/utils/crypto.util';
 import { ensureProjectDataPlaneSchema } from '../projects/provisioning/project-schema.initializer';
 import { MailService } from '../mail/mail.service';
@@ -92,23 +98,29 @@ export class AppAuthService {
     return createHash('sha256').update(raw).digest('hex');
   }
 
-  async resolveProject(
-    identifier: string,
-  ): Promise<{ id: string; ref: string; slug: string; creds: ProjectDbCredentials }> {
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identifier);
-    const or: Array<{ id?: string; slug?: string; ref?: string }> = [
-      { ref: identifier },
-      { slug: identifier },
-    ];
-    if (isUuid) or.push({ id: identifier });
-
-    const project = await this.prisma.project.findFirst({
+  /**
+   * Finds the non-deleted project an identifier (ref, UUID or slug) refers to.
+   * An exact ref match always wins over another project's look-alike slug, so a
+   * project can never capture requests meant for a different project's ref.
+   */
+  private async findProjectRecord(identifier: string): Promise<Project> {
+    if (!isLookupableIdentifier(identifier)) throw new NotFoundException('Project not found');
+    const rows = await this.prisma.project.findMany({
       where: {
         status: { not: 'DELETED' },
-        OR: or,
+        OR: projectIdentifierConditions(identifier),
       },
+      take: 3,
     });
+    const project = pickProjectByIdentifier(rows, identifier);
     if (!project) throw new NotFoundException(`Project ${identifier} not found`);
+    return project;
+  }
+
+  /** Data-plane credentials of a project — only ever for ACTIVE projects with a usable password. */
+  private dataPlaneAccess(
+    project: Project,
+  ): { id: string; ref: string; slug: string; creds: ProjectDbCredentials } {
     // Only ACTIVE projects have a verified database of their own; never serve anything else.
     if (project.status !== 'ACTIVE') throw projectDatabaseUnavailable();
 
@@ -136,25 +148,25 @@ export class AppAuthService {
     };
   }
 
+  async resolveProject(
+    identifier: string,
+  ): Promise<{ id: string; ref: string; slug: string; creds: ProjectDbCredentials }> {
+    return this.dataPlaneAccess(await this.findProjectRecord(identifier));
+  }
+
+  /**
+   * Like resolveProject, but only for the project's owner. Ownership is checked
+   * before anything else, so a non-owner learns nothing about the project's state.
+   */
   async resolveProjectForOwner(
     identifier: string,
-    ownerId?: string,
+    ownerId: string,
   ): Promise<{ id: string; ref: string; slug: string; creds: ProjectDbCredentials }> {
-    const resolved = await this.resolveProject(identifier);
-    if (!ownerId) return resolved;
-
-    const owned = await this.prisma.project.findFirst({
-      where: {
-        id: resolved.id,
-        ownerId,
-        status: { not: 'DELETED' },
-      },
-      select: { id: true },
-    });
-    if (!owned) {
+    const project = await this.findProjectRecord(identifier);
+    if (typeof ownerId !== 'string' || ownerId.length === 0 || project.ownerId !== ownerId) {
       throw new ForbiddenException('You do not own this project');
     }
-    return resolved;
+    return this.dataPlaneAccess(project);
   }
 
   async withProjectClient<T>(

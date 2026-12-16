@@ -52,12 +52,14 @@ export class TenantAccessGuard implements CanActivate {
     //    always authenticate as that specific end-user (never accidentally elevate to service_role).
     if (bearer && !bearer.startsWith('sky_')) {
       let keyRole: 'anon' | 'service_role' | null = null;
+      let keyProjectId: string | null = null;
       if (rawApiKey) {
         const validated = await this.projectsService.validateApiKey(identifier, rawApiKey);
         if (!validated) {
           throw new UnauthorizedException('Invalid or revoked API key');
         }
         keyRole = validated.role;
+        keyProjectId = validated.projectId;
       }
 
       const { payload, projectRef } = await this.appAuthService.resolveAndVerifyToken(
@@ -69,6 +71,10 @@ export class TenantAccessGuard implements CanActivate {
       }
 
       const resolved = await this.appAuthService.resolveProject(projectRef);
+      // A supplied key must belong to the same project the token was verified for.
+      if (keyProjectId !== null && keyProjectId !== resolved.id) {
+        throw new UnauthorizedException('Invalid or revoked API key');
+      }
       req.tenantCaller = {
         mode: 'authenticated',
         projectId: resolved.id,

@@ -11,20 +11,8 @@ import { CreateProjectDto, UpdateProjectDto, CreateProjectApiKeyDto } from './dt
 import { encrypt, decrypt } from '../common/utils/crypto.util';
 import { ProjectDbCredentials, projectDatabaseUnavailable } from '../database-studio/project-connection.manager';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto';
+import { findFirstByProjectIdentifier } from '../common/utils/project-identifier.util';
 import { ConfigService } from '@nestjs/config';
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function getProjectOrConditions(identifier: string): Array<{ id?: string; slug?: string; ref?: string }> {
-  const or: Array<{ id?: string; slug?: string; ref?: string }> = [
-    { slug: identifier },
-    { ref: identifier },
-  ];
-  if (UUID_REGEX.test(identifier)) {
-    or.push({ id: identifier });
-  }
-  return or;
-}
 
 @Injectable()
 export class ProjectsService {
@@ -50,12 +38,21 @@ export class ProjectsService {
 
   /**
    * Ensure unique slug by appending counter if needed.
+   *
+   * A slug is also treated as taken when it equals another project's ref: URLs
+   * accept either, so a look-alike slug must never be handed out.
    */
+  private async isSlugTaken(slug: string): Promise<boolean> {
+    if (await this.prisma.project.findUnique({ where: { slug } })) return true;
+    if (await this.prisma.project.findUnique({ where: { ref: slug } })) return true;
+    return false;
+  }
+
   private async getUniqueSlug(baseSlug: string): Promise<string> {
     let slug = baseSlug;
     let counter = 1;
 
-    while (await this.prisma.project.findUnique({ where: { slug } })) {
+    while (await this.isSlugTaken(slug)) {
       counter++;
       slug = `${baseSlug.slice(0, 45)}-${counter}`;
     }
@@ -233,26 +230,28 @@ export class ProjectsService {
    * Find project by ID, slug, or ref.
    */
   async findOne(identifier: string, ownerId: string) {
-    const project = await this.prisma.project.findFirst({
-      where: {
-        ownerId,
-        status: { not: 'DELETED' },
-        OR: getProjectOrConditions(identifier),
-      },
-      include: {
-        apiKeys: {
-          select: {
-            id: true,
-            name: true,
-            type: true,
-            keyPrefix: true,
-            createdAt: true,
-            lastUsedAt: true,
-            revoked: true,
+    const project = await findFirstByProjectIdentifier(identifier, (match) =>
+      this.prisma.project.findFirst({
+        where: {
+          ownerId,
+          status: { not: 'DELETED' },
+          ...match,
+        },
+        include: {
+          apiKeys: {
+            select: {
+              id: true,
+              name: true,
+              type: true,
+              keyPrefix: true,
+              createdAt: true,
+              lastUsedAt: true,
+              revoked: true,
+            },
           },
         },
-      },
-    });
+      }),
+    );
 
     if (!project) {
       throw new NotFoundException(`Project "${identifier}" not found`);
@@ -379,13 +378,15 @@ export class ProjectsService {
   ): Promise<{ projectId: string; ref: string; role: 'anon' | 'service_role' } | null> {
     if (!rawKey || typeof rawKey !== 'string') return null;
 
-    const projectRecord = await this.prisma.project.findFirst({
-      where: {
-        status: { not: 'DELETED' },
-        OR: getProjectOrConditions(identifier),
-      },
-      select: { id: true, ref: true },
-    });
+    const projectRecord = await findFirstByProjectIdentifier(identifier, (match) =>
+      this.prisma.project.findFirst({
+        where: {
+          status: { not: 'DELETED' },
+          ...match,
+        },
+        select: { id: true, ref: true },
+      }),
+    );
 
     if (!projectRecord) return null;
 
@@ -443,13 +444,15 @@ export class ProjectsService {
    * Get Database connection credentials for a project.
    */
   async getDatabaseConfig(identifier: string, ownerId: string) {
-    const projectRecord = await this.prisma.project.findFirst({
-      where: {
-        ownerId,
-        status: { not: 'DELETED' },
-        OR: getProjectOrConditions(identifier),
-      },
-    });
+    const projectRecord = await findFirstByProjectIdentifier(identifier, (match) =>
+      this.prisma.project.findFirst({
+        where: {
+          ownerId,
+          status: { not: 'DELETED' },
+          ...match,
+        },
+      }),
+    );
 
     if (!projectRecord) {
       throw new NotFoundException(`Project "${identifier}" not found`);
@@ -476,13 +479,15 @@ export class ProjectsService {
    * refuses (503) instead of connecting anywhere else.
    */
   async getDataPlaneCredentials(identifier: string, ownerId: string): Promise<ProjectDbCredentials> {
-    const projectRecord = await this.prisma.project.findFirst({
-      where: {
-        ownerId,
-        status: { not: 'DELETED' },
-        OR: getProjectOrConditions(identifier),
-      },
-    });
+    const projectRecord = await findFirstByProjectIdentifier(identifier, (match) =>
+      this.prisma.project.findFirst({
+        where: {
+          ownerId,
+          status: { not: 'DELETED' },
+          ...match,
+        },
+      }),
+    );
 
     if (!projectRecord) {
       throw new NotFoundException(`Project "${identifier}" not found`);
@@ -517,12 +522,14 @@ export class ProjectsService {
    * Get database credentials for a project by ref or slug (for REST API / Realtime).
    */
   async getProjectCredentialsByRef(identifier: string) {
-    const projectRecord = await this.prisma.project.findFirst({
-      where: {
-        status: { not: 'DELETED' },
-        OR: getProjectOrConditions(identifier),
-      },
-    });
+    const projectRecord = await findFirstByProjectIdentifier(identifier, (match) =>
+      this.prisma.project.findFirst({
+        where: {
+          status: { not: 'DELETED' },
+          ...match,
+        },
+      }),
+    );
 
     if (!projectRecord) {
       throw new NotFoundException(`Project "${identifier}" not found`);

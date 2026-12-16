@@ -19,6 +19,11 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isLookupableIdentifier,
+  pickProjectByIdentifier,
+  projectIdentifierConditions,
+} from '../common/utils/project-identifier.util';
 
 export interface StorageBucket {
   name: string;
@@ -73,20 +78,19 @@ export class StorageService {
   }
 
   private async resolveProjectRef(identifier: string): Promise<string> {
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identifier);
-    const or: Array<{ id?: string; slug?: string; ref?: string }> = [
-      { ref: identifier },
-      { slug: identifier },
-    ];
-    if (isUuid) or.push({ id: identifier });
-
-    const project = await this.prisma.project.findFirst({
+    if (!isLookupableIdentifier(identifier)) {
+      throw new NotFoundException('Project not found');
+    }
+    const rows = await this.prisma.project.findMany({
       where: {
         status: { not: 'DELETED' },
-        OR: or,
+        OR: projectIdentifierConditions(identifier),
       },
-      select: { ref: true },
+      select: { id: true, ref: true, slug: true },
+      take: 3,
     });
+    // Deterministic: an exact ref match always wins over another project's look-alike slug.
+    const project = pickProjectByIdentifier(rows, identifier);
     if (!project) throw new NotFoundException(`Project "${identifier}" not found`);
     return project.ref;
   }
