@@ -53,7 +53,8 @@ pnpm dev
    # - Set strong database passwords
    # - Set COOKIE_SECURE=true
    # - Set NODE_ENV=production
-   # - Update CORS_ORIGINS to your domain
+   # - Set APP_URL to the API's public https address (e.g. https://api.yourdomain.com)
+   # - Update CORS_ORIGINS to your domain, plus every website that calls a project's API
    ```
 
 3. **TLS certificates**
@@ -116,6 +117,9 @@ The control-plane schema is applied with Prisma migrations (`apps/api/prisma/mig
 - [ ] Strong, unique passwords for all services
 - [ ] `COOKIE_SECURE=true`
 - [ ] `NODE_ENV=production`
+- [ ] `APP_URL` set to the API's public https address. Without it, every project's API page shows a
+      `localhost` Project URL, and end-user auth links and OAuth callbacks point to `localhost`
+- [ ] `CORS_ORIGINS` lists the dashboard and every website that calls a project's API from the browser
 - [ ] TLS certificates installed
 - [ ] PostgreSQL not exposed publicly
 - [ ] Redis not exposed publicly
